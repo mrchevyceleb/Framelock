@@ -11,6 +11,10 @@ namespace Framelock.Engine;
 /// <summary>
 /// Headless end-to-end check: <c>Framelock.exe --selftest seconds=6 fps=120 w=1920 h=1080 encoder=auto pause=1 replay=1</c>.
 /// Records the primary display, verifies the files with ffprobe and writes a report to logs/selftest.txt.
+/// <para><c>rt=1</c> is for machines that cannot keep up (CI runners with no GPU and a software encoder): when the
+/// recorder's own stats show the pipeline fell behind, a frame-rate, duration or audio/video mismatch is reported as a
+/// WARN with the achieved numbers instead of a failure. Everything else stays fatal, and a run that kept up is still
+/// held to the strict tolerances.</para>
 /// </summary>
 public static class SelfTest
 {
@@ -21,6 +25,7 @@ public static class SelfTest
         var opts = args.Where(a => a.Contains('=')).Select(a => a.Split('=', 2)).ToDictionary(a => a[0].ToLowerInvariant(), a => a[1]);
         string Opt(string k, string d) => opts.TryGetValue(k, out var v) ? v : d;
         int ok = 0;
+        bool relaxed = false;
         try
         {
             FFmpegSetup.Init();
@@ -84,6 +89,7 @@ public static class SelfTest
             };
             rc.SetWindowVisible(false);
             if (Opt("replay", "0") == "1") s.ReplayEnabled = true;
+            bool requestRelaxed = Opt("rt", "0") == "1";
 
             int seconds = int.Parse(Opt("seconds", "6"));
             var sw = Stopwatch.StartNew();
@@ -110,6 +116,17 @@ public static class SelfTest
             expected += 0.3;
             var st = rc.Stats;
             Say($"Stats: out {st?.OutputFps:F1} fps, capture {st?.CaptureFps:F1} fps, lagged {st?.Lagged}, enc dropped {st?.EncoderDropped}, {st?.VideoMbps:F1} Mbps, work {st?.WorkMsAvg:F2}/{st?.WorkMsMax:F1} ms, source {st?.SourceWidth}x{st?.SourceHeight} hdr={st?.Hdr}, {st?.EncoderLabel}");
+            // rt=1 only relaxes the three timing checks, and only when the recorder's own stats show the machine could
+            // not keep up (more than 5% under target, or any lagged frame slot): a GPU-less runner produces a genuinely
+            // lower frame rate and a longer wall-clock file, which says nothing about whether the build is broken. A
+            // machine that kept up is still held to the strict limits.
+            bool behind = st != null && (st.Lagged > 0 || st.CaptureFps < s.Fps * 0.95 || st.OutputFps < s.Fps * 0.95);
+            relaxed = requestRelaxed && behind;
+            Say(requestRelaxed
+                ? relaxed
+                    ? $"Tolerances: RELAXED (rt=1) - this machine is environment-limited: capture {st?.CaptureFps:F1} fps / output {st?.OutputFps:F1} fps against a {s.Fps} fps target, {st?.Lagged} lagged frame slots. Frame rate, duration and audio/video sync are reported as WARN, everything else is still fatal."
+                    : $"Tolerances: STRICT (rt=1 requested, but the pipeline kept up: capture {st?.CaptureFps:F1} fps / output {st?.OutputFps:F1} fps against a {s.Fps} fps target, {st?.Lagged} lagged frame slots). Every assertion is held to 2% / 0.6 s / 0.1 s."
+                : "Tolerances: STRICT (no rt=1): frame rate within 2%, duration within 0.6 s, audio/video within 0.1 s.");
             Say($"Audio: desktop={rc.Pipeline?.Audio.DesktopStatus} mic={rc.Pipeline?.Audio.MicStatus}");
             if (s.ReplayEnabled) await rc.SaveReplayAsync();
             await rc.StopRecordingAsync();
@@ -121,7 +138,7 @@ public static class SelfTest
             foreach (var file in saved.Distinct())
             {
                 bool isReplay = Path.GetFileName(file).StartsWith("Replay", StringComparison.OrdinalIgnoreCase);
-                if (!ProbeFile(file, s, isReplay ? 0 : expected, Say)) ok = 1;
+                if (!ProbeFile(file, s, isReplay ? 0 : expected, Say, relaxed)) ok = 1;
             }
         }
         catch (Exception ex)
@@ -129,7 +146,9 @@ public static class SelfTest
             Say("FAILED: " + ex);
             ok = 1;
         }
-        Say(ok == 0 ? "SELFTEST PASSED" : "SELFTEST FAILED");
+        Say(ok == 0
+            ? relaxed ? "SELFTEST PASSED (relaxed tolerances: this machine could not keep up)" : "SELFTEST PASSED"
+            : "SELFTEST FAILED");
         File.WriteAllText(Path.Combine(Paths.Logs, "selftest.txt"), report.ToString());
         return ok;
     }
@@ -294,7 +313,11 @@ public static class SelfTest
         return w;
     }
 
-    private static bool ProbeFile(string file, AppSettings s, double expectedSeconds, Action<string> say)
+    /// <summary>Suffix for a timing check relaxed by rt=1, so the log can never read like a clean strict pass.</summary>
+    private static string RelaxedNote(bool relaxed) =>
+        relaxed ? " (relaxed: this machine could not keep up - not counted as a failure)" : "";
+
+    private static bool ProbeFile(string file, AppSettings s, double expectedSeconds, Action<string> say, bool relaxed = false)
     {
         var ffprobe = Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffprobe.exe");
         if (!File.Exists(ffprobe))
@@ -330,15 +353,28 @@ public static class SelfTest
                 say($"video: {Str(st, "codec_name")} {Str(st, "codec_tag_string")} {w}x{h} {Str(st, "pix_fmt")} r={Str(st, "r_frame_rate")} avg={Str(st, "avg_frame_rate")} dur={vDur:F3}s packets={packets} (≈{fps:F2} fps) start={Str(st, "start_time")}");
                 int ew = s.UseSourceResolution ? w : s.OutputWidth, eh = s.UseSourceResolution ? h : s.OutputHeight;
                 if (w != ew || h != eh) { say($"FAIL: expected {ew}x{eh}"); pass = false; }
-                if (Math.Abs(fps - s.Fps) > s.Fps * 0.02) { say($"FAIL: frame rate {fps:F2} != {s.Fps}"); pass = false; }
-                if (expectedSeconds > 0 && Math.Abs(vDur - expectedSeconds) > 0.6) { say($"FAIL: duration {vDur:F2}s, expected ≈{expectedSeconds:F2}s"); pass = false; }
+                // rt=1 on a machine that could not keep up: these three timing checks describe the machine, not the build.
+                if (Math.Abs(fps - s.Fps) > s.Fps * 0.02)
+                {
+                    say($"{(relaxed ? "WARN" : "FAIL")}: frame rate {fps:F2} != {s.Fps}{RelaxedNote(relaxed)}");
+                    if (!relaxed) pass = false;
+                }
+                if (expectedSeconds > 0 && Math.Abs(vDur - expectedSeconds) > 0.6)
+                {
+                    say($"{(relaxed ? "WARN" : "FAIL")}: duration {vDur:F2}s, expected ≈{expectedSeconds:F2}s{RelaxedNote(relaxed)}");
+                    if (!relaxed) pass = false;
+                }
             }
             else if (type == "audio")
             {
                 audio++;
                 double aDur = Dbl(st, "duration");
                 say($"audio: {Str(st, "codec_name")} {Str(st, "sample_rate")}Hz ch={Str(st, "channels")} dur={aDur:F3}s start={Str(st, "start_time")} name={(st.TryGetProperty("tags", out var tg) && (tg.TryGetProperty("title", out var t) || tg.TryGetProperty("handler_name", out t)) ? t.GetString() : "")}");
-                if (vDur > 0 && Math.Abs(aDur - vDur) > 0.1) { say($"FAIL: audio/video duration differ by {(aDur - vDur) * 1000:F0} ms"); pass = false; }
+                if (vDur > 0 && Math.Abs(aDur - vDur) > 0.1)
+                {
+                    say($"{(relaxed ? "WARN" : "FAIL")}: audio/video duration differ by {(aDur - vDur) * 1000:F0} ms{RelaxedNote(relaxed)}");
+                    if (!relaxed) pass = false;
+                }
             }
         }
         say($"format: {Str(doc.RootElement.GetProperty("format"), "format_name")} dur={Str(doc.RootElement.GetProperty("format"), "duration")} chapters={doc.RootElement.GetProperty("chapters").GetArrayLength()}");
