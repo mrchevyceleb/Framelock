@@ -34,6 +34,9 @@ public sealed class RecorderController : ObservableObject, IDisposable
     private bool _windowVisible = true;
     private bool _rebuildPending;
     private readonly List<Task> _finalizing = new();
+    // One per live sink. Started is completed on the UI thread the moment that sink's finalize task exists, so a stop
+    // can await the hand-off instead of guessing how long the dispatcher will take to get to it. UI thread only.
+    private readonly Dictionary<FileSink, SinkFinalize> _sinkFinalizes = new();
     private CaptureTarget? _lastTarget;
     private WebcamCapture? _webcam;
     private WebcamConfig? _webcamConfig;
@@ -524,14 +527,74 @@ public sealed class RecorderController : ObservableObject, IDisposable
             AudioCompanion.PathFor(finalPath));
         p.Hub.Add(sink);
         var captured = (sink, finalPath, crashSafe, container, p);
-        _ = sink.Completion.ContinueWith(t => _ui.BeginInvoke(() => TrackFinalize(OnSinkCompleted(captured.sink, captured.finalPath, captured.crashSafe, captured.container, captured.p, t.Result))));
+        var finalize = new SinkFinalize();
+        lock (_sinkFinalizes) _sinkFinalizes[sink] = finalize;
+        // Nothing here may touch t.Result: a faulted sink completion would throw inside this continuation where nobody
+        // observes it, and that recording would never finalize.
+        _ = sink.Completion.ContinueWith(t => OnSinkDone(captured, t, finalize), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         return sink;
     }
 
-    private void TrackFinalize(Task t)
+    /// <summary>A live sink's registration hand-off, completed on the UI thread when its finalize task exists.</summary>
+    private sealed class SinkFinalize
     {
-        _finalizing.Add(t);
-        t.ContinueWith(_ => _ui.BeginInvoke(() => _finalizing.Remove(t)));
+        public readonly TaskCompletionSource<Task> Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    /// <summary>Runs on a worker thread when the sink stops writing; hands the finalize to the UI thread.</summary>
+    private void OnSinkDone((FileSink sink, string finalPath, bool crashSafe, ContainerFormat container, CapturePipeline p) captured, Task<FileSinkResult> done, SinkFinalize finalize)
+    {
+        if (done.Status == TaskStatus.RanToCompletion)
+        {
+            var result = done.Result;
+            _ui.BeginInvoke(() => { ForgetSink(captured.sink); TrackFinalize(OnSinkCompleted(captured.sink, captured.finalPath, captured.crashSafe, captured.container, captured.p, result), finalize); });
+            return;
+        }
+        Exception error = done.IsCanceled
+            ? new TaskCanceledException("The recording sink stopped without reporting a result.")
+            : done.Exception?.GetBaseException() ?? new InvalidOperationException("The recording sink stopped without reporting a result.");
+        Log.Error("Recording sink ended without a result", error);
+        _ui.BeginInvoke(() => { ForgetSink(captured.sink); OnSinkFaulted(captured.sink, captured.p, error, finalize); });
+    }
+
+    private void ForgetSink(FileSink sink)
+    {
+        lock (_sinkFinalizes) _sinkFinalizes.Remove(sink);
+    }
+
+    private void TrackFinalize(Task task, SinkFinalize finalize)
+    {
+        _finalizing.Add(task);
+        // Registered and handed over before anything is awaited: a stop waiting on this can never miss it.
+        finalize.Started.TrySetResult(task);
+        task.ContinueWith(_ => _ui.BeginInvoke(() => _finalizing.Remove(task)), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    /// <summary>The sink broke instead of reporting a result: end the recording the way a failed recording ends.</summary>
+    private void OnSinkFaulted(FileSink sink, CapturePipeline p, Exception error, SinkFinalize finalize)
+    {
+        p.Hub.Remove(sink);
+        bool unexpected = _sink == sink && IsRecording;
+        if (unexpected)
+        {
+            _sink = null;
+            State = RecorderState.Finalizing;
+            ApplyRecordingPriority(false);
+        }
+        Notify?.Invoke(new Notification("Recording failed",
+            "The recording could not be finished and may be incomplete.\n\n" + error.Message,
+            File.Exists(sink.Path) ? sink.Path : null, IsError: true));
+        if (unexpected)
+        {
+            State = RecorderState.Idle;
+            Elapsed = TimeSpan.Zero;
+            FileSize = "";
+            _ = StopEncoderIfUnused();
+            UpdateLifecycle();
+        }
+        finalize.Started.TrySetResult(Task.CompletedTask);
     }
 
     private async Task OnSinkCompleted(FileSink sink, string finalPath, bool crashSafe, ContainerFormat container, CapturePipeline p, FileSinkResult r)
@@ -649,12 +712,23 @@ public sealed class RecorderController : ObservableObject, IDisposable
         State = RecorderState.Finalizing;
         StatusText = "Finishing…";
         ApplyRecordingPriority(false);
+        SinkFinalize? finalize;
+        lock (_sinkFinalizes) _sinkFinalizes.Remove(sink, out finalize);
         try
         {
             await sink.Completion;
-            await Task.Delay(50); // let OnSinkCompleted register
-            var pending = _finalizing.ToArray();
-            await Task.WhenAll(pending);
+        }
+        catch (Exception ex) { Log.Error("Recording sink ended with an error", ex); }
+        try
+        {
+            // The finalize callback runs on the UI thread, which may be busy; await the hand-off it makes instead of
+            // waiting a guessed 50 ms, otherwise a pending rebuild could dispose the pipeline mid-remux.
+            if (finalize != null)
+            {
+                var registered = await finalize.Started.Task;
+                await registered;
+            }
+            await Task.WhenAll(_finalizing.ToArray());
         }
         catch (Exception ex) { Log.Error("Stop failed", ex); }
         State = RecorderState.Idle;
