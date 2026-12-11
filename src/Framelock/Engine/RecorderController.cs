@@ -195,7 +195,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
                 _pipeline.SourceLost += msg => _ui.BeginInvoke(() => OnSourceLost(msg));
                 _pipeline.EncoderFailed += msg => _ui.BeginInvoke(() => OnEncoderFailed(msg));
                 _pipeline.Fatal += ex => _ui.BeginInvoke(() => OnFatal(ex));
-                _pipeline.Audio.MicResolved += (id, name) => _ui.BeginInvoke(() => OnMicResolved(id, name));
+                _pipeline.Audio.MicResolved += (id, name, dropped) => _ui.BeginInvoke(() => OnMicResolved(id, name, dropped));
                 _pipeline.Audio.MicFailed += msg => _ui.BeginInvoke(() => OnMicFailed(msg));
                 _lastTarget = null;
                 ApplyAudio();
@@ -478,11 +478,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
             var prev = _pipeline;
             if (!EnsurePipeline() || _pipeline == null) throw new InvalidOperationException(StatusText);
             var p = _pipeline;
-            if (Settings.MicEnabled)
-            {
-                if (p == prev) ApplyAudio();
-                if (!await p.Audio.EnsureMicReadyAsync()) throw new InvalidOperationException(p.Audio.MicError ?? "No active microphone found. Connect a mic or turn off Microphone in Audio.");
-            }
+            if (Settings.MicEnabled) { if (p == prev) ApplyAudio(); if (!await p.Audio.EnsureMicReadyAsync()) throw new InvalidOperationException(p.Audio.MicError ?? "No active microphone found. Connect a mic or turn off Microphone in Audio."); }
             if (State != RecorderState.Starting || _pipeline != p) return;
             CheckDiskSpace();
             // Validate the destination before showing a countdown or warming the encoder.
@@ -820,11 +816,13 @@ public sealed class RecorderController : ObservableObject, IDisposable
         _lastTarget = null;
     }
 
-    private void OnMicResolved(string id, string name)
+    private void OnMicResolved(string id, string name, string? droppedFrom)
     {
-        if (Settings.MicDeviceId == null || (string.Equals(Settings.MicDeviceId, id, StringComparison.Ordinal) && Settings.MicDeviceName == name)) return;
-        Settings.MicDeviceName = name;
-        Settings.MicDeviceId = id;
+        if (Settings.MicDeviceId != null && id.Length > 0 && (!string.Equals(Settings.MicDeviceId, id, StringComparison.Ordinal) || Settings.MicDeviceName != name))
+        { Settings.MicDeviceName = name; Settings.MicDeviceId = id; }
+        if (droppedFrom != null && IsRecording && Settings.MicEnabled)
+            Notify?.Invoke(new Notification(droppedFrom == name ? "Microphone reconnected" : "Microphone switched",
+                droppedFrom == name ? $"{name} disconnected briefly and reconnected." : $"{droppedFrom} disconnected. Now recording from {name}.", IsError: true));
     }
 
     private void OnMicFailed(string message)

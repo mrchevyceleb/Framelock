@@ -26,6 +26,7 @@ public sealed class AudioSource : IDisposable
     private double _errAvg;
     private float _lastL, _lastR;
     private volatile bool _disposing;
+    private readonly TaskCompletionSource<Exception?> _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public AudioSourceSpec Spec { get; }
     public TimelineBuffer Buffer { get; } = new();
@@ -52,6 +53,7 @@ public sealed class AudioSource : IDisposable
             {
                 Failed = true;
                 FailReason = e.Exception?.Message ?? "Device disconnected";
+                _started.TrySetResult(e.Exception ?? new InvalidOperationException(FailReason));
                 Log.Warn($"Audio source '{spec.Label}' stopped: {FailReason}");
             }
         };
@@ -61,7 +63,7 @@ public sealed class AudioSource : IDisposable
     public static async Task<AudioSource> CreateAsync(AudioSourceSpec spec, long t0Ticks)
     {
         var format = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
-        if (spec.Kind == AudioSourceKind.Microphone) return OpenMicrophone(spec, format, t0Ticks);
+        if (spec.Kind == AudioSourceKind.Microphone) return await OpenMicrophoneAsync(spec, format, t0Ticks);
 
         WasapiRecorder rec;
         if (spec.Kind == AudioSourceKind.ProcessLoopback)
@@ -93,45 +95,48 @@ public sealed class AudioSource : IDisposable
     }
 
     /// <summary>Opens the saved mic, falling back to the same mic by name, then the default mic, then any active mic.</summary>
-    private static AudioSource OpenMicrophone(AudioSourceSpec spec, WaveFormat format, long t0Ticks)
+    private static async Task<AudioSource> OpenMicrophoneAsync(AudioSourceSpec spec, WaveFormat format, long t0Ticks)
     {
-        using var en = new MMDeviceEnumerator();
-        var active = en.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).Select(d => { using (d) return (d.ID, d.FriendlyName); }).ToList();
-        var ids = new List<string>();
-        void Add(string? id)
+        var ordered = new List<string>();
+        using (var en = new MMDeviceEnumerator())
         {
-            var m = string.IsNullOrEmpty(id) ? default : active.FirstOrDefault(a => string.Equals(a.ID, id, StringComparison.OrdinalIgnoreCase));
-            if (m.ID != null && !ids.Contains(m.ID, StringComparer.OrdinalIgnoreCase)) ids.Add(m.ID);
+            var byId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using (var endpoints = en.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
+                foreach (var d in endpoints) using (d) byId[d.ID] = d.FriendlyName;
+            if (byId.Count == 0) throw new InvalidOperationException("No active microphone found. Connect a mic or turn off Microphone in Audio.");
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void Push(string? id) { if (id != null && byId.ContainsKey(id) && seen.Add(id)) ordered.Add(id); }
+            if (!string.IsNullOrEmpty(spec.DeviceId))
+            {
+                Push(spec.DeviceId);
+                var name = spec.DeviceName;
+                if (string.IsNullOrEmpty(name)) { try { using var old = en.GetDevice(spec.DeviceId); name = old.FriendlyName; } catch { } }
+                if (!string.IsNullOrEmpty(name)) Push(byId.FirstOrDefault(kv => string.Equals(kv.Value, name, StringComparison.OrdinalIgnoreCase)).Key);
+            }
+            var role = spec.VoiceProcessing ? Role.Communications : Role.Console;
+            if (en.TryGetDefaultAudioEndpoint(DataFlow.Capture, role, out var def)) using (def) Push(def.ID);
+            if (role != Role.Console && en.TryGetDefaultAudioEndpoint(DataFlow.Capture, Role.Console, out var cdef)) using (cdef) Push(cdef.ID);
+            foreach (var id in byId.Keys) Push(id);
         }
-        if (!string.IsNullOrEmpty(spec.DeviceId))
-        {
-            Add(spec.DeviceId);
-            var name = spec.DeviceName;
-            if (string.IsNullOrEmpty(name)) { try { using var old = en.GetDevice(spec.DeviceId); name = old.FriendlyName; } catch { } }
-            if (!string.IsNullOrEmpty(name)) Add(active.FirstOrDefault(a => string.Equals(a.FriendlyName, name, StringComparison.OrdinalIgnoreCase)).ID);
-        }
-        var role = spec.VoiceProcessing ? Role.Communications : Role.Console;
-        if (en.TryGetDefaultAudioEndpoint(DataFlow.Capture, role, out var def)) using (def) Add(def.ID);
-        if (role != Role.Console && en.TryGetDefaultAudioEndpoint(DataFlow.Capture, Role.Console, out var cdef)) using (cdef) Add(cdef.ID);
-        foreach (var a in active) Add(a.ID);
-        if (ids.Count == 0) throw new InvalidOperationException("No active microphone found. Connect a mic or turn off Microphone in Audio.");
-
         Exception? last = null;
-        foreach (var id in ids)
+        foreach (var id in ordered)
         {
-            MMDevice? dev = null; WasapiRecorder? rec = null;
             try
             {
-                dev = en.GetDevice(id);
-                var b = new WasapiRecorderBuilder().WithDevice(dev).WithSharedMode().WithFormat(format);
-                if (spec.VoiceProcessing) b = b.WithCommunicationsMode();
-                rec = b.Build();
-                var src = StartSource(spec, rec, t0Ticks);
+                AudioSource src;
+                using (var en = new MMDeviceEnumerator())
+                using (var dev = en.GetDevice(id))
+                {
+                    var b = new WasapiRecorderBuilder().WithDevice(dev).WithSharedMode().WithFormat(format);
+                    src = StartSource(spec, (spec.VoiceProcessing ? b.WithCommunicationsMode() : b).Build(), t0Ticks);
+                }
+                var err = await Task.WhenAny(src._started.Task, Task.Delay(1500)) == src._started.Task ? await src._started.Task : new TimeoutException("Microphone produced no audio packets.");
+                if (err != null) { src.Dispose(); throw err; }
                 if (spec.DeviceId != null && !string.Equals(id, spec.DeviceId, StringComparison.OrdinalIgnoreCase))
                     Log.Info($"Microphone fallback: saved device unavailable, switched to [{src.DeviceName}]");
                 return src;
             }
-            catch (Exception ex) { if (rec == null) dev?.Dispose(); last = ex; }
+            catch (Exception ex) { last = ex; }
         }
         if (last is UnauthorizedAccessException or System.Runtime.InteropServices.COMException { HResult: unchecked((int)0x80070005) })
             throw new InvalidOperationException("Microphone access is blocked. Enable microphone access for desktop apps in Windows Settings → Privacy & security → Microphone.", last);
@@ -142,6 +147,7 @@ public sealed class AudioSource : IDisposable
 
     private void OnData(ReadOnlySpan<byte> buffer, AudioClientBufferFlags flags, long devicePosition, long qpcPosition)
     {
+        _started.TrySetResult(null);
         try
         {
             bool silent = (flags & AudioClientBufferFlags.Silent) != 0;

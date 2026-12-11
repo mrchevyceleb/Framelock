@@ -432,12 +432,7 @@ public sealed class MainViewModel : ObservableObject
     public string? MicDeviceId
     {
         get => S.MicDeviceId ?? "";
-        set
-        {
-            if (_refreshingAudio || value == null) return;
-            S.MicDeviceName = value.Length == 0 ? null : CaptureDevices.FirstOrDefault(d => d.Id == value)?.Name;
-            S.MicDeviceId = value.Length == 0 ? null : value;
-        }
+        set { if (_refreshingAudio || value == null) return; S.MicDeviceName = value.Length == 0 ? null : CaptureDevices.FirstOrDefault(d => d.Id == value)?.Name; S.MicDeviceId = value.Length == 0 ? null : value; }
     }
 
     private float _desktopLevel, _micLevel;
@@ -639,9 +634,7 @@ public sealed class MainViewModel : ObservableObject
                 break;
             case nameof(AppSettings.VideoEncoder): OnPropertyChanged(nameof(EncoderWarning)); OnPropertyChanged(nameof(SelectedEncoder)); break;
             case nameof(AppSettings.MicDeviceId):
-                if (!string.IsNullOrEmpty(S.MicDeviceId) && CaptureDevices.All(d => d.Id != S.MicDeviceId)) RefreshAudioDevices();
-                else OnPropertyChanged(nameof(MicDeviceId));
-                break;
+                if (!string.IsNullOrEmpty(S.MicDeviceId) && CaptureDevices.All(d => d.Id != S.MicDeviceId)) RefreshAudioDevices(); else OnPropertyChanged(nameof(MicDeviceId)); break;
         }
         if (e.PropertyName is nameof(AppSettings.BitrateMbps) or nameof(AppSettings.RateControl) or nameof(AppSettings.AudioBitrateKbps) or nameof(AppSettings.SeparateAudioTracks))
             OnPropertyChanged(nameof(EstimatedSize));

@@ -49,7 +49,7 @@ public sealed class AudioEngine : IDisposable
     public bool MicUnavailable { get { lock (_srcLock) return _micSpec != null && (_mic == null || _mic.Failed); } }
     public long PositionSamples => Interlocked.Read(ref _pos);
 
-    public event Action<string, string>? MicResolved;
+    public event Action<string, string, string?>? MicResolved;
     public event Action<string>? MicFailed;
 
     public AudioEngine(long t0Ticks, AppSettings settings, AudioEncoder mix, AudioEncoder? desktop, AudioEncoder? mic)
@@ -73,17 +73,11 @@ public sealed class AudioEngine : IDisposable
         Volatile.Write(ref _applyTask, ApplyAsync(desktop, mic, version));
     }
 
-    /// <summary>Waits for any pending audio switch and retries a missing/failed mic once before recording starts.</summary>
+    /// <summary>Waits for any pending audio switch and returns whether the microphone is capturing.</summary>
     public async Task<bool> EnsureMicReadyAsync()
     {
-        for (int i = 0; i < 2; i++)
-        {
-            Task t;
-            do { t = Volatile.Read(ref _applyTask); await t; } while (!ReferenceEquals(t, Volatile.Read(ref _applyTask)));
-            AudioSourceSpec? d, m;
-            lock (_srcLock) { if (_mic is { Failed: false }) return true; if (_micSpec == null) return false; d = _desktopSpec; m = _micSpec; }
-            if (i == 0) Apply(d, m);
-        }
+        Task t;
+        do { t = Volatile.Read(ref _applyTask); await t; } while (!ReferenceEquals(t, Volatile.Read(ref _applyTask)));
         return IsMicCapturing;
     }
 
@@ -116,8 +110,9 @@ public sealed class AudioEngine : IDisposable
         {
             MicStatus = micSrc.DeviceName;
             MicError = null;
-            if (mic.DeviceId != null && micSrc.DeviceId != null && (!string.Equals(micSrc.DeviceId, mic.DeviceId, StringComparison.Ordinal) || micSrc.DeviceName != mic.DeviceName))
-                MicResolved?.Invoke(micSrc.DeviceId, micSrc.DeviceName);
+            var droppedFrom = oldMic is { Failed: true } ? oldMic.DeviceName : null;
+            bool changed = mic.DeviceId != null && micSrc.DeviceId != null && (!string.Equals(micSrc.DeviceId, mic.DeviceId, StringComparison.Ordinal) || micSrc.DeviceName != mic.DeviceName);
+            if (changed || droppedFrom != null) MicResolved?.Invoke(micSrc.DeviceId ?? "", micSrc.DeviceName, droppedFrom);
         }
         else
         {
@@ -173,11 +168,13 @@ public sealed class AudioEngine : IDisposable
 
     private void RetryFailedSources()
     {
-        if (Environment.TickCount64 < _nextRetry || !Volatile.Read(ref _applyTask).IsCompleted) return;
-        _nextRetry = Environment.TickCount64 + 3000;
+        if (!Volatile.Read(ref _applyTask).IsCompleted) return;
         AudioSourceSpec? d, m;
         lock (_srcLock)
         {
+            bool urgent = _mic is { Failed: true };
+            if (!urgent && Environment.TickCount64 < _nextRetry) return;
+            _nextRetry = Environment.TickCount64 + 3000;
             bool desktopBad = _desktopSpec != null && (_desktop == null || _desktop.Failed);
             bool micBad = _micSpec != null && (_mic == null || _mic.Failed);
             if (!desktopBad && !micBad) return;
