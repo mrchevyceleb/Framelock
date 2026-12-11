@@ -402,31 +402,37 @@ public sealed class MainViewModel : ObservableObject
 
     // ================================================================== audio
 
+    private bool _refreshingAudio;
     public void RefreshAudioDevices()
     {
-        RenderDevices.Clear();
-        RenderDevices.Add(new AudioDevice("", "System default", false));
-        foreach (var d in AudioDevices.Get(DataFlow.Render)) RenderDevices.Add(d);
-        CaptureDevices.Clear();
-        CaptureDevices.Add(new AudioDevice("", "System default", false));
-        foreach (var d in AudioDevices.Get(DataFlow.Capture)) CaptureDevices.Add(d);
-        AudioApps.Clear();
-        foreach (var exe in WindowInfo.GetAudioCandidateProcesses().Select(p => p.exe).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x))
-            AudioApps.Add(exe);
-        if (!string.IsNullOrEmpty(S.DesktopAppExe) && !AudioApps.Contains(S.DesktopAppExe)) AudioApps.Insert(0, S.DesktopAppExe);
+        _refreshingAudio = true;
+        try
+        {
+            RenderDevices.Clear();
+            RenderDevices.Add(new AudioDevice("", "System default", false));
+            foreach (var d in AudioDevices.Get(DataFlow.Render)) RenderDevices.Add(d);
+            CaptureDevices.Clear();
+            CaptureDevices.Add(new AudioDevice("", "System default", false));
+            foreach (var d in AudioDevices.Get(DataFlow.Capture)) CaptureDevices.Add(d);
+            AudioApps.Clear();
+            foreach (var exe in WindowInfo.GetAudioCandidateProcesses().Select(p => p.exe).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x))
+                AudioApps.Add(exe);
+            if (!string.IsNullOrEmpty(S.DesktopAppExe) && !AudioApps.Contains(S.DesktopAppExe)) AudioApps.Insert(0, S.DesktopAppExe);
+        }
+        finally { _refreshingAudio = false; }
         OnPropertyChanged(nameof(DesktopDeviceId));
         OnPropertyChanged(nameof(MicDeviceId));
     }
 
-    public string DesktopDeviceId
+    public string? DesktopDeviceId
     {
         get => S.DesktopDeviceId ?? "";
-        set => S.DesktopDeviceId = string.IsNullOrEmpty(value) ? null : value;
+        set { if (!_refreshingAudio && value != null) S.DesktopDeviceId = value.Length == 0 ? null : value; }
     }
-    public string MicDeviceId
+    public string? MicDeviceId
     {
         get => S.MicDeviceId ?? "";
-        set => S.MicDeviceId = string.IsNullOrEmpty(value) ? null : value;
+        set { if (_refreshingAudio || value == null) return; S.MicDeviceName = value.Length == 0 ? null : CaptureDevices.FirstOrDefault(d => d.Id == value)?.Name; S.MicDeviceId = value.Length == 0 ? null : value; }
     }
 
     private float _desktopLevel, _micLevel;
@@ -438,18 +444,22 @@ public sealed class MainViewModel : ObservableObject
     private string _desktopStatus = "", _micStatus = "";
     public string DesktopStatus { get => _desktopStatus; private set => Set(ref _desktopStatus, value); }
     public string MicStatus { get => _micStatus; private set => Set(ref _micStatus, value); }
+    private string? _micWarning;
+    public string? MicWarning { get => _micWarning; private set => Set(ref _micWarning, value); }
 
     private void UpdateMeters()
     {
         var a = Rec.Pipeline?.Audio;
-        if (a == null) { DesktopLevel = MicLevel = 0; return; }
+        if (a == null) { DesktopLevel = MicLevel = 0; MicWarning = null; return; }
         // Fast attack, smooth release.
         DesktopLevel = a.DesktopLevel >= DesktopLevel ? a.DesktopLevel : DesktopLevel * 0.85f + a.DesktopLevel * 0.15f;
         MicLevel = a.MicLevel >= MicLevel ? a.MicLevel : MicLevel * 0.85f + a.MicLevel * 0.15f;
         MicGateOpen = a.MicGateOpen;
         PushToTalkActive = a.PushToTalkActive;
         DesktopStatus = a.DesktopStatus;
-        MicStatus = a.MicStatus;
+        bool bad = S.MicEnabled && a.MicUnavailable;
+        MicStatus = bad ? "Mic unavailable" : a.MicStatus;
+        MicWarning = bad ? (a.MicError ?? "Microphone disconnected. Connect a mic or turn off Microphone in Audio.") : null;
     }
 
     public string StatsText
@@ -623,6 +633,8 @@ public sealed class MainViewModel : ObservableObject
                 RefreshEncoders();
                 break;
             case nameof(AppSettings.VideoEncoder): OnPropertyChanged(nameof(EncoderWarning)); OnPropertyChanged(nameof(SelectedEncoder)); break;
+            case nameof(AppSettings.MicDeviceId):
+                if (!string.IsNullOrEmpty(S.MicDeviceId) && CaptureDevices.All(d => d.Id != S.MicDeviceId)) RefreshAudioDevices(); else OnPropertyChanged(nameof(MicDeviceId)); break;
         }
         if (e.PropertyName is nameof(AppSettings.BitrateMbps) or nameof(AppSettings.RateControl) or nameof(AppSettings.AudioBitrateKbps) or nameof(AppSettings.SeparateAudioTracks))
             OnPropertyChanged(nameof(EstimatedSize));

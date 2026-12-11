@@ -319,12 +319,13 @@
                             </StackPanel>
 
                             <!-- mini meters -->
-                            <Grid Grid.Column="2" Margin="24,0,12,0" VerticalAlignment="Center" MaxWidth="260" HorizontalAlignment="Left" MinWidth="140">
+                            <Grid Grid.Column="2" Margin="24,0,12,0" VerticalAlignment="Center" MaxWidth="290" HorizontalAlignment="Left" MinWidth="160">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
@@ -340,6 +341,10 @@
                                     </Grid>
                                 </ToggleButton>
                                 <ProgressBar Grid.Row="1" Grid.Column="1" Margin="0,6,0,0" Style="{StaticResource MeterBar}" Value="{Binding MicLevel, Converter={StaticResource Meter}, Mode=OneWay}" />
+                                <TextBlock Grid.Row="2" Grid.Column="1" Margin="0,3,0,0" FontSize="11" Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis"
+                                           Text="{Binding MicStatus}" ToolTip="{Binding MicStatus}" Visibility="{Binding MicWarning, Converter={StaticResource NullVis}, ConverterParameter=invert}" />
+                                <TextBlock Grid.Row="2" Grid.Column="1" Margin="0,3,0,0" FontSize="11" Foreground="{StaticResource RecBrush}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                           Text="Mic unavailable" ToolTip="{Binding MicWarning}" Visibility="{Binding MicWarning, Converter={StaticResource NullVis}}" />
                             </Grid>
 
                             <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
@@ -589,7 +594,11 @@
                                             <TextBlock Grid.Column="2" Style="{StaticResource ValueText}" VerticalAlignment="Center" Text="{Binding S.MicVolume, Converter={StaticResource Pct}}" />
                                         </Grid>
                                         <ProgressBar Margin="36,6,52,0" Style="{StaticResource MeterBar}" Value="{Binding MicLevel, Converter={StaticResource Meter}, Mode=OneWay}" />
-                                        <TextBlock Style="{StaticResource Hint}" Margin="36,4,0,0" Text="{Binding MicStatus}" />
+                                        <TextBlock Style="{StaticResource Hint}" Margin="36,4,0,0" Text="{Binding MicStatus}"
+                                                   Visibility="{Binding MicWarning, Converter={StaticResource NullVis}, ConverterParameter=invert}" />
+                                        <Border Margin="0,8,0,0" CornerRadius="6" Padding="10,7" Background="#22FF3B4E" Visibility="{Binding MicWarning, Converter={StaticResource NullVis}}">
+                                            <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource RecBrush}" Text="{Binding MicWarning}" />
+                                        </Border>
 
                                         <CheckBox Style="{StaticResource Toggle}" Margin="0,12,0,2" Content="Noise gate (silence background noise)" IsChecked="{Binding S.MicNoiseGate}" />
                                         <Grid Visibility="{Binding S.MicNoiseGate, Converter={StaticResource BoolVis}}">

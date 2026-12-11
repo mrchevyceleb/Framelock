@@ -119,6 +119,8 @@ public sealed class AppSettings : ObservableObject
     public bool MicEnabled { get => _micEnabled; set => Set(ref _micEnabled, value); }
     private string? _micDeviceId;
     public string? MicDeviceId { get => _micDeviceId; set => Set(ref _micDeviceId, value); }
+    private string? _micDeviceName;
+    public string? MicDeviceName { get => _micDeviceName; set => Set(ref _micDeviceName, value); }
     private double _micVolume = 1.0;
     public double MicVolume { get => _micVolume; set => Set(ref _micVolume, value); }
     private bool _micMuted;
