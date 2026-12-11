@@ -86,7 +86,6 @@ public static class SelfTest
                 if (n.FilePath != null && !n.IsError) saved.Add(n.FilePath);
             };
             rc.SetWindowVisible(false);
-            if (Opt("replay", "0") == "1") s.ReplayEnabled = true;
 
             int seconds = int.Parse(Opt("seconds", "6"));
             if (!hasMic && !opts.ContainsKey("mic"))
@@ -98,6 +97,7 @@ public static class SelfTest
                 Say("No-mic guard verified: blocked recording with acknowledgement alert");
                 s.MicEnabled = false; rc.ApplyAudio();
             }
+            if (Opt("replay", "0") == "1") s.ReplayEnabled = true;
             var sw = Stopwatch.StartNew();
             await rc.StartRecordingAsync();
             if (!rc.IsRecording) throw new Exception("Recording did not start: " + rc.StatusText);
