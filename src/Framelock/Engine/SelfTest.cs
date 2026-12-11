@@ -32,6 +32,7 @@ public static class SelfTest
             Directory.CreateDirectory(outDir);
             foreach (var f in Directory.GetFiles(outDir)) try { File.Delete(f); } catch { }
 
+            bool hasMic = Audio.AudioDevices.Get(NAudio.CoreAudioApi.DataFlow.Capture).Count > 0;
             var s = new AppSettings
             {
                 OutputFolder = outDir,
@@ -44,7 +45,9 @@ public static class SelfTest
                 SpeedPreset = Enum.Parse<SpeedPreset>(Opt("speed", "Balanced"), true),
                 Container = Enum.Parse<ContainerFormat>(Opt("container", "Mp4"), true),
                 CrashSafe = Opt("crashsafe", "1") == "1",
-                MicEnabled = Opt("mic", "1") == "1",
+                MicEnabled = Opt("mic", hasMic ? "1" : "0") == "1",
+                MicDeviceId = opts.GetValueOrDefault("micid"),
+                MicDeviceName = opts.GetValueOrDefault("micname"),
                 DesktopAudioEnabled = Opt("desktop", "1") == "1",
                 SplitEveryMinutes = 0,
                 FileNameTemplate = "selftest {res} {fps}",
@@ -86,6 +89,15 @@ public static class SelfTest
             if (Opt("replay", "0") == "1") s.ReplayEnabled = true;
 
             int seconds = int.Parse(Opt("seconds", "6"));
+            if (!hasMic && !opts.ContainsKey("mic"))
+            {
+                bool blocked = false;
+                Action<Notification> onGuard = n => { if (n.IsError && n.RequiresAcknowledgement) blocked = true; };
+                rc.Notify += onGuard; s.MicEnabled = true; await rc.StartRecordingAsync(); rc.Notify -= onGuard;
+                if (rc.IsRecording || !blocked) throw new Exception("No-mic guard did not block recording");
+                Say("No-mic guard verified: blocked recording with acknowledgement alert");
+                s.MicEnabled = false; rc.ApplyAudio();
+            }
             var sw = Stopwatch.StartNew();
             await rc.StartRecordingAsync();
             if (!rc.IsRecording) throw new Exception("Recording did not start: " + rc.StatusText);
@@ -110,7 +122,7 @@ public static class SelfTest
             expected += 0.3;
             var st = rc.Stats;
             Say($"Stats: out {st?.OutputFps:F1} fps, capture {st?.CaptureFps:F1} fps, lagged {st?.Lagged}, enc dropped {st?.EncoderDropped}, {st?.VideoMbps:F1} Mbps, work {st?.WorkMsAvg:F2}/{st?.WorkMsMax:F1} ms, source {st?.SourceWidth}x{st?.SourceHeight} hdr={st?.Hdr}, {st?.EncoderLabel}");
-            Say($"Audio: desktop={rc.Pipeline?.Audio.DesktopStatus} mic={rc.Pipeline?.Audio.MicStatus}");
+            Say($"Audio: desktop={rc.Pipeline?.Audio.DesktopStatus} mic={rc.Pipeline?.Audio.MicStatus} (id={s.MicDeviceId ?? "default"}, name={s.MicDeviceName ?? "-"})");
             if (s.ReplayEnabled) await rc.SaveReplayAsync();
             await rc.StopRecordingAsync();
             flicker?.Close();

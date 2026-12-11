@@ -28,6 +28,7 @@ public sealed class AudioEngine : IDisposable
     private readonly object _srcLock = new();
     private long _nextRetry;
     private int _applyVersion;
+    private Task _applyTask = Task.CompletedTask;
 
     private long _pos;
     private readonly float[] _d = new float[Block * 2], _m = new float[Block * 2], _mix = new float[Block * 2];
@@ -43,7 +44,13 @@ public sealed class AudioEngine : IDisposable
     public bool PushToTalkActive { get; private set; }
     public string DesktopStatus { get; private set; } = "Off";
     public string MicStatus { get; private set; } = "Off";
+    public string? MicError { get; private set; }
+    public bool IsMicCapturing { get { lock (_srcLock) return _mic is { Failed: false }; } }
+    public bool MicUnavailable { get { lock (_srcLock) return _micSpec != null && (_mic == null || _mic.Failed); } }
     public long PositionSamples => Interlocked.Read(ref _pos);
+
+    public event Action<string, string>? MicResolved;
+    public event Action<string>? MicFailed;
 
     public AudioEngine(long t0Ticks, AppSettings settings, AudioEncoder mix, AudioEncoder? desktop, AudioEncoder? mic)
     {
@@ -63,44 +70,77 @@ public sealed class AudioEngine : IDisposable
     public void Apply(AudioSourceSpec? desktop, AudioSourceSpec? mic)
     {
         int version = Interlocked.Increment(ref _applyVersion);
-        _ = ApplyAsync(desktop, mic, version);
+        Volatile.Write(ref _applyTask, ApplyAsync(desktop, mic, version));
+    }
+
+    /// <summary>Waits for any pending audio switch and retries a missing/failed mic once before recording starts.</summary>
+    public async Task<bool> EnsureMicReadyAsync()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            Task t;
+            do { t = Volatile.Read(ref _applyTask); await t; } while (!ReferenceEquals(t, Volatile.Read(ref _applyTask)));
+            AudioSourceSpec? d, m;
+            lock (_srcLock) { if (_mic is { Failed: false }) return true; if (_micSpec == null) return false; d = _desktopSpec; m = _micSpec; }
+            if (i == 0) Apply(d, m);
+        }
+        return IsMicCapturing;
     }
 
     private async Task ApplyAsync(AudioSourceSpec? desktop, AudioSourceSpec? mic, int version)
     {
-        if (desktop != _desktopSpec || (_desktop?.Failed ?? false))
+        bool needDesktop, needMic;
+        lock (_srcLock)
         {
-            var created = desktop == null ? null : await TryCreate(desktop);
+            needDesktop = desktop != _desktopSpec || (desktop != null && (_desktop == null || _desktop.Failed));
+            needMic = mic != _micSpec || (mic != null && (_mic == null || _mic.Failed));
+        }
+        if (needDesktop)
+        {
+            var (created, _) = desktop == null ? (null, null) : await TryCreate(desktop);
             if (version != _applyVersion) { created?.Dispose(); return; }
             AudioSource? old;
             lock (_srcLock) { old = _desktop; _desktop = created; _desktopSpec = desktop; }
             old?.Dispose();
             DesktopStatus = desktop == null ? "Off" : created == null ? "Unavailable" : created.DeviceName;
         }
-        if (mic != _micSpec || (_mic?.Failed ?? false))
+        if (!needMic) return;
+        var (micSrc, error) = mic == null ? (null, null) : await TryCreate(mic);
+        if (version != _applyVersion) { micSrc?.Dispose(); return; }
+        var resolved = mic != null && micSrc != null && mic.DeviceId != null ? mic with { DeviceId = micSrc.DeviceId, DeviceName = micSrc.DeviceName } : mic;
+        AudioSource? oldMic;
+        lock (_srcLock) { oldMic = _mic; _mic = micSrc; _micSpec = resolved; }
+        oldMic?.Dispose();
+        if (mic == null) { MicStatus = "Off"; MicError = null; }
+        else if (micSrc != null)
         {
-            var created = mic == null ? null : await TryCreate(mic);
-            if (version != _applyVersion) { created?.Dispose(); return; }
-            AudioSource? old;
-            lock (_srcLock) { old = _mic; _mic = created; _micSpec = mic; }
-            old?.Dispose();
-            MicStatus = mic == null ? "Off" : created == null ? "Unavailable" : created.DeviceName;
+            MicStatus = micSrc.DeviceName;
+            MicError = null;
+            if (mic.DeviceId != null && micSrc.DeviceId != null && (!string.Equals(micSrc.DeviceId, mic.DeviceId, StringComparison.Ordinal) || micSrc.DeviceName != mic.DeviceName))
+                MicResolved?.Invoke(micSrc.DeviceId, micSrc.DeviceName);
+        }
+        else
+        {
+            MicStatus = "Mic unavailable";
+            var msg = error ?? "Microphone unavailable.";
+            if (MicError != msg) { MicError = msg; MicFailed?.Invoke(msg); }
         }
     }
 
-    private async Task<AudioSource?> TryCreate(AudioSourceSpec spec)
+    private async Task<(AudioSource? Source, string? Error)> TryCreate(AudioSourceSpec spec)
     {
-        try { return await AudioSource.CreateAsync(spec, _t0); }
+        try { return (await AudioSource.CreateAsync(spec, _t0), null); }
         catch (Exception ex)
         {
-            Log.Warn($"Audio source '{spec.Label}' failed to start: {ex.Message}");
+            if (spec.Kind != AudioSourceKind.Microphone || MicError != ex.Message)
+                Log.Warn($"Audio source '{spec.Label}' failed to start: {ex.Message}");
             // Game-audio-only capture can fail (old Windows / protected app): fall back to the whole desktop.
             if (spec.Kind == AudioSourceKind.ProcessLoopback)
             {
-                try { return await AudioSource.CreateAsync(spec with { Kind = AudioSourceKind.DeviceLoopback, DeviceId = null, Label = "Desktop audio (fallback)" }, _t0); }
-                catch (Exception ex2) { Log.Warn("Desktop audio fallback failed: " + ex2.Message); }
+                try { return (await AudioSource.CreateAsync(spec with { Kind = AudioSourceKind.DeviceLoopback, DeviceId = null, Label = "Desktop audio (fallback)" }, _t0), null); }
+                catch (Exception ex2) { Log.Warn("Desktop audio fallback failed: " + ex2.Message); return (null, ex2.Message); }
             }
-            return null;
+            return (null, ex.Message);
         }
     }
 
@@ -133,16 +173,15 @@ public sealed class AudioEngine : IDisposable
 
     private void RetryFailedSources()
     {
-        if (Environment.TickCount64 < _nextRetry) return;
+        if (Environment.TickCount64 < _nextRetry || !Volatile.Read(ref _applyTask).IsCompleted) return;
         _nextRetry = Environment.TickCount64 + 3000;
-        bool desktopBad = _desktopSpec != null && (_desktop == null || _desktop.Failed);
-        bool micBad = _micSpec != null && (_mic == null || _mic.Failed);
-        if (!desktopBad && !micBad) return;
-        var d = _desktopSpec; var m = _micSpec;
+        AudioSourceSpec? d, m;
         lock (_srcLock)
         {
-            if (desktopBad) _desktopSpec = null;
-            if (micBad) _micSpec = null;
+            bool desktopBad = _desktopSpec != null && (_desktop == null || _desktop.Failed);
+            bool micBad = _micSpec != null && (_mic == null || _mic.Failed);
+            if (!desktopBad && !micBad) return;
+            d = _desktopSpec; m = _micSpec;
         }
         Apply(d, m);
     }

@@ -1,7 +1,7 @@
 # Builds Framelock (Release) and runs its built-in self-test: records the display for a few seconds, pauses, saves an
 # instant replay, remuxes and checks the output with ffprobe. Used by the Build check and before every release.
 # GitHub runners have a desktop session (1024x768, software D3D11) but no GPU or microphone, so this records with the
-# CPU encoder; a missing microphone is reported but doesn't fail the self-test. Needs the FFmpeg runtime restored first.
+# CPU encoder and skips mic capture when no capture device is present. Needs the FFmpeg runtime restored first.
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 dotnet build (Join-Path $repoRoot 'src/Framelock/Framelock.csproj') -c Release

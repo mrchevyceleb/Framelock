@@ -63,10 +63,20 @@ public sealed class HudWindow : Window
         var stopIcon = new Rectangle { Width = 11, Height = 11, RadiusX = 2, RadiusY = 2, Fill = Placement.Res("RecBrush") };
         var stop = MakeButton(stopIcon, "Stop recording", () => _ = rec.StopRecordingAsync());
 
+        var micWarn = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0x3B, 0x4E)), BorderBrush = Placement.Res("RecBrush"), BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10), Padding = new Thickness(7, 2, 7, 2), Margin = new Thickness(4, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Microphone unavailable — your voice is not being recorded",
+            Child = new TextBlock { Text = "NO MIC", FontSize = 11, FontWeight = FontWeights.Bold, Foreground = Placement.Res("RecBrush") },
+        };
+        micWarn.SetBinding(VisibilityProperty, new Binding(nameof(RecorderController.MicAlert)) { Source = rec, Converter = new BoolToVisibility() });
+
         var row = new StackPanel { Orientation = Orientation.Horizontal };
         row.Children.Add(dot);
         row.Children.Add(time);
         row.Children.Add(size);
+        row.Children.Add(micWarn);
         row.Children.Add(pause);
         row.Children.Add(marker);
         row.Children.Add(stop);

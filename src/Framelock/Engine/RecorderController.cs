@@ -84,6 +84,8 @@ public sealed class RecorderController : ObservableObject, IDisposable
     public string OutputInfo { get => _outputInfo; private set => Set(ref _outputInfo, value); }
     private int _markerCount;
     public int MarkerCount { get => _markerCount; private set => Set(ref _markerCount, value); }
+    private bool _micAlert;
+    public bool MicAlert { get => _micAlert; private set => Set(ref _micAlert, value); }
 
     public RecorderController(SettingsStore store, Dispatcher ui)
     {
@@ -193,6 +195,8 @@ public sealed class RecorderController : ObservableObject, IDisposable
                 _pipeline.SourceLost += msg => _ui.BeginInvoke(() => OnSourceLost(msg));
                 _pipeline.EncoderFailed += msg => _ui.BeginInvoke(() => OnEncoderFailed(msg));
                 _pipeline.Fatal += ex => _ui.BeginInvoke(() => OnFatal(ex));
+                _pipeline.Audio.MicResolved += (id, name) => _ui.BeginInvoke(() => OnMicResolved(id, name));
+                _pipeline.Audio.MicFailed += msg => _ui.BeginInvoke(() => OnMicFailed(msg));
                 _lastTarget = null;
                 ApplyAudio();
                 PushOverlays();
@@ -338,7 +342,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
             }
         }
         if (s.MicEnabled)
-            mic = new AudioSourceSpec(AudioSourceKind.Microphone, s.MicDeviceId, 0, false, s.MicVoiceProcessing, "Microphone");
+            mic = new AudioSourceSpec(AudioSourceKind.Microphone, s.MicDeviceId, 0, false, s.MicVoiceProcessing, "Microphone", s.MicDeviceName);
         p.Audio.Apply(desktop, mic);
     }
 
@@ -473,6 +477,12 @@ public sealed class RecorderController : ObservableObject, IDisposable
             }
             if (!EnsurePipeline() || _pipeline == null) throw new InvalidOperationException(StatusText);
             var p = _pipeline;
+            if (Settings.MicEnabled)
+            {
+                ApplyAudio();
+                if (!await p.Audio.EnsureMicReadyAsync()) throw new InvalidOperationException(p.Audio.MicError ?? "No active microphone found. Connect a mic or turn off Microphone in Audio.");
+            }
+            if (State != RecorderState.Starting || _pipeline != p) return;
             CheckDiskSpace();
             // Validate the destination before showing a countdown or warming the encoder.
             _finalPath = BuildPath(Settings.FileNameTemplate, ContainerExt(Settings.Container));
@@ -488,6 +498,8 @@ public sealed class RecorderController : ObservableObject, IDisposable
             if (State != RecorderState.Starting || _pipeline != p) return; // cancelled
             if (Settings.SourceKind == SourceKind.Webcam && (_webcam?.IsReady != true || _webcam.IsStalled))
                 throw new InvalidOperationException(WebcamStatus);
+            if (Settings.MicEnabled && !p.Audio.IsMicCapturing)
+                throw new InvalidOperationException(p.Audio.MicError ?? "Microphone stopped before recording started.");
 
             _splitIndex = 0;
             // The sink listens before the keyframe is asked for: a slow file open must not miss it (and then wait for the
@@ -788,6 +800,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
         }
         var p = _pipeline;
         Stats = p?.Stats;
+        MicAlert = Settings.MicEnabled && p?.Audio.MicUnavailable == true;
         if (p != null && IsRecording)
         {
             long now = State == RecorderState.Paused ? _pauseStartUs : p.NowUs;
@@ -804,6 +817,19 @@ public sealed class RecorderController : ObservableObject, IDisposable
         StatusText = msg;
         Notify?.Invoke(new Notification("Capture source lost", IsRecording ? msg + " - still recording (black frames)." : msg, IsError: true));
         _lastTarget = null;
+    }
+
+    private void OnMicResolved(string id, string name)
+    {
+        if (Settings.MicDeviceId == null || (string.Equals(Settings.MicDeviceId, id, StringComparison.Ordinal) && Settings.MicDeviceName == name)) return;
+        Settings.MicDeviceName = name;
+        Settings.MicDeviceId = id;
+    }
+
+    private void OnMicFailed(string message)
+    {
+        MicAlert = Settings.MicEnabled;
+        if (IsRecording) Notify?.Invoke(new Notification("Microphone lost", message + " Your voice is not being recorded.", IsError: true));
     }
 
     private void OnWebcamLost(string message)
