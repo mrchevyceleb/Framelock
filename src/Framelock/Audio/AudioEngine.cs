@@ -29,6 +29,7 @@ public sealed class AudioEngine : IDisposable
     private long _nextRetry;
     private int _applyVersion;
     private Task _applyTask = Task.CompletedTask;
+    private string? _droppedMic;
 
     private long _pos;
     private readonly float[] _d = new float[Block * 2], _m = new float[Block * 2], _mix = new float[Block * 2];
@@ -105,12 +106,13 @@ public sealed class AudioEngine : IDisposable
         AudioSource? oldMic;
         lock (_srcLock) { oldMic = _mic; _mic = micSrc; _micSpec = resolved; }
         oldMic?.Dispose();
-        if (mic == null) { MicStatus = "Off"; MicError = null; }
+        if (oldMic is { Failed: true }) _droppedMic = oldMic.DeviceName;
+        if (mic == null) { MicStatus = "Off"; MicError = _droppedMic = null; }
         else if (micSrc != null)
         {
             MicStatus = micSrc.DeviceName;
             MicError = null;
-            var droppedFrom = oldMic is { Failed: true } ? oldMic.DeviceName : null;
+            var droppedFrom = _droppedMic; _droppedMic = null;
             bool changed = mic.DeviceId != null && micSrc.DeviceId != null && (!string.Equals(micSrc.DeviceId, mic.DeviceId, StringComparison.Ordinal) || micSrc.DeviceName != mic.DeviceName);
             if (changed || droppedFrom != null) MicResolved?.Invoke(micSrc.DeviceId ?? "", micSrc.DeviceName, droppedFrom);
         }
