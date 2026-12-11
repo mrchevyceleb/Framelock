@@ -456,7 +456,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
     {
         var p = _pipeline;
         if (p == null || !p.EncoderRunning) return;
-        if (IsRecording || State != RecorderState.Idle || _replay != null || p.Hub.SinkCount > 0) return;
+        if (IsRecording || State != RecorderState.Idle || _replay != null || Settings.ReplayEnabled || p.Hub.SinkCount > 0) return;
         await p.StopEncoderAsync();
     }
 
@@ -475,11 +475,12 @@ public sealed class RecorderController : ObservableObject, IDisposable
                 if (Settings.SourceKind == SourceKind.Webcam) throw new InvalidOperationException(WebcamStatus);
                 Notify?.Invoke(new Notification("Recording without webcam", WebcamStatus + " The screen recording will continue without the camera overlay.", IsError: true));
             }
+            var prev = _pipeline;
             if (!EnsurePipeline() || _pipeline == null) throw new InvalidOperationException(StatusText);
             var p = _pipeline;
             if (Settings.MicEnabled)
             {
-                ApplyAudio();
+                if (p == prev) ApplyAudio();
                 if (!await p.Audio.EnsureMicReadyAsync()) throw new InvalidOperationException(p.Audio.MicError ?? "No active microphone found. Connect a mic or turn off Microphone in Audio.");
             }
             if (State != RecorderState.Starting || _pipeline != p) return;
@@ -828,7 +829,8 @@ public sealed class RecorderController : ObservableObject, IDisposable
 
     private void OnMicFailed(string message)
     {
-        MicAlert = Settings.MicEnabled;
+        if (!Settings.MicEnabled || _pipeline?.Audio.MicUnavailable != true) return;
+        MicAlert = true;
         if (IsRecording) Notify?.Invoke(new Notification("Microphone lost", message + " Your voice is not being recorded.", IsError: true));
     }
 
