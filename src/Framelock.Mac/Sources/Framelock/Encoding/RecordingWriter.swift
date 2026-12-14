@@ -63,6 +63,8 @@ final class RecordingWriter {
     private var state: State = .recording
     private var startHostTime: CMTime = .invalid
     private var pausedAccumulated: CMTime = .zero
+    private var pauseHostTime: CMTime = .invalid
+    private var resumeHostTime: CMTime = .invalid
     private var pauseCutoffFileTime: CMTime = .zero
     private var lastVideoFilePTS: CMTime = .invalid
     private var lastVideoBuffer: CVPixelBuffer?
@@ -81,15 +83,20 @@ final class RecordingWriter {
         self.config = config
         self.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, config.fps)))
 
-        let ext = config.container.fileExtension
         if config.crashSafe {
-            let base = config.finalURL.deletingPathExtension().lastPathComponent
-            self.activeVideoURL = config.finalURL.deletingLastPathComponent()
-                .appendingPathComponent("\(base).recording.\(ext)")
+            var candidate = AudioCompanion.recordingPath(for: config.finalURL)
+            var idx = 2
+            while FileManager.default.fileExists(atPath: candidate.path) {
+                let base = config.finalURL.deletingPathExtension().lastPathComponent
+                candidate = config.finalURL.deletingLastPathComponent()
+                    .appendingPathComponent("\(base).recording-\(idx).\(config.container.fileExtension)")
+                idx += 1
+            }
+            self.activeVideoURL = candidate
         } else {
             self.activeVideoURL = config.finalURL
+            try? FileManager.default.removeItem(at: activeVideoURL)
         }
-        try? FileManager.default.removeItem(at: activeVideoURL)
 
         let fileType: AVFileType = config.container == .mov ? .mov : .mp4
         let vw = try AVAssetWriter(outputURL: activeVideoURL, fileType: fileType)
@@ -178,10 +185,11 @@ final class RecordingWriter {
 
     // MARK: - Live Controls (thread-safe)
 
-    func pause() {
+    func pause(at hostTime: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) {
         queue.sync {
             guard state == .recording else { return }
             state = .paused
+            pauseHostTime = hostTime
             let videoEnd = lastVideoFilePTS.isValid ? CMTimeAdd(lastVideoFilePTS, frameDuration) : .zero
             let audioEnd = CMTime(value: CMTimeValue(writtenAudioFrames), timescale: CMTimeScale(AudioMixer.sampleRate))
             pauseCutoffFileTime = CMTimeMaximum(videoEnd, audioEnd)
@@ -194,6 +202,8 @@ final class RecordingWriter {
     func resume(at hostTime: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) {
         queue.sync {
             guard state == .paused else { return }
+            resumeHostTime = hostTime
+            pauseHostTime = .invalid
             fadeInRemainingFrames = 240 // 5ms smooth click-free fade-in
 
             if sessionStarted {
@@ -318,16 +328,47 @@ final class RecordingWriter {
     }
 
     private func appendAudioLocked(block: AudioMixBlock) {
-        guard state == .recording, sessionStarted else { return }
+        guard sessionStarted, state != .finished else { return }
         guard let mixIn = mixAudioInput, mixIn.isReadyForMoreMediaData else { return }
 
-        var mixSamples = block.mix
-        var desktopSamples = block.desktop
-        var micSamples = block.mic
+        let sr = Double(AudioMixer.sampleRate)
+        let blockStartSec = CMTimeGetSeconds(block.hostTime)
+        let blockEndSec = blockStartSec + Double(block.frameCount) / sr
+        var sliceStart = 0
+        var sliceEnd = block.frameCount
+
+        if state == .paused {
+            // Drain any remaining audio spoken BEFORE Pause arrived through the mixer's 80ms buffer.
+            guard pauseHostTime.isValid else { return }
+            let cutoffSec = CMTimeGetSeconds(pauseHostTime)
+            if blockStartSec >= cutoffSec { return }
+            if blockEndSec > cutoffSec {
+                sliceEnd = max(0, min(block.frameCount, Int(((cutoffSec - blockStartSec) * sr).rounded())))
+            }
+        } else {
+            // While recording, discard audio spoken BEFORE start or during a paused interval.
+            let floorTime = resumeHostTime.isValid ? resumeHostTime : startHostTime
+            if floorTime.isValid {
+                let floorSec = CMTimeGetSeconds(floorTime)
+                if blockEndSec <= floorSec { return }
+                if blockStartSec < floorSec {
+                    sliceStart = max(0, min(block.frameCount, Int(((floorSec - blockStartSec) * sr).rounded())))
+                }
+            }
+        }
+
+        let framesToWrite = sliceEnd - sliceStart
+        guard framesToWrite > 0 else { return }
+
+        let lo = sliceStart * 2
+        let hi = sliceEnd * 2
+        var mixSamples = (sliceStart == 0 && sliceEnd == block.frameCount) ? block.mix : Array(block.mix[lo..<hi])
+        var desktopSamples = (sliceStart == 0 && sliceEnd == block.frameCount) ? block.desktop : Array(block.desktop[lo..<hi])
+        var micSamples = (sliceStart == 0 && sliceEnd == block.frameCount) ? block.mic : Array(block.mic[lo..<hi])
 
         // Apply smooth 5ms click-free fade-in right after Resume
-        if fadeInRemainingFrames > 0 {
-            let fadeFrames = min(fadeInRemainingFrames, block.frameCount)
+        if state == .recording && fadeInRemainingFrames > 0 {
+            let fadeFrames = min(fadeInRemainingFrames, framesToWrite)
             let totalFade: Float = 240.0
             for i in 0..<fadeFrames {
                 let done = totalFade - Float(fadeInRemainingFrames - i)
@@ -351,7 +392,11 @@ final class RecordingWriter {
            let sb = AudioMixer.makeSampleBuffer(from: micSamples, pts: pts) {
             _ = mIn.append(sb)
         }
-        writtenAudioFrames += Int64(block.frameCount)
+        writtenAudioFrames += Int64(framesToWrite)
+        if state == .paused {
+            let audioEnd = CMTime(value: CMTimeValue(writtenAudioFrames), timescale: CMTimeScale(AudioMixer.sampleRate))
+            pauseCutoffFileTime = CMTimeMaximum(pauseCutoffFileTime, audioEnd)
+        }
     }
 
     // MARK: - Finalization, Crash-Safe Faststart Remux, & Chapters
@@ -388,15 +433,14 @@ final class RecordingWriter {
         }
 
         guard snapshot.started, snapshot.frames > 0, videoWriter.status == .completed else {
-            let fileSize = (try? FileManager.default.attributesOfItem(atPath: activeVideoURL.path)[.size] as? Int64) ?? 0
-            let recoverable = snapshot.started && snapshot.frames > 0 && fileSize >= 64 * 1024
-            if !recoverable {
+            let keepPartial = snapshot.started && snapshot.frames > 0 && FileManager.default.fileExists(atPath: activeVideoURL.path)
+            if !keepPartial {
                 try? FileManager.default.removeItem(at: activeVideoURL)
                 if let cURL = companionURL { try? FileManager.default.removeItem(at: cURL) }
             }
             let underlying = (videoWriter.error as NSError?)?.userInfo[NSUnderlyingErrorKey].map { " (\($0))" } ?? ""
             var msg = snapshot.err ?? ((videoWriter.error?.localizedDescription ?? "No video frames were recorded.") + underlying)
-            if recoverable {
+            if keepPartial {
                 msg += " Partial crash-safe recording kept at \(activeVideoURL.path)."
             }
             throw NSError(domain: "Framelock", code: 32, userInfo: [NSLocalizedDescriptionKey: msg])
@@ -473,7 +517,9 @@ final class RecordingWriter {
             kVTCompressionPropertyKey_RealTime as String: true,
             AVVideoMaxKeyFrameIntervalKey: max(1, config.fps * config.keyframeSeconds),
             AVVideoExpectedSourceFrameRateKey: config.fps,
-            AVVideoAllowFrameReorderingKey: true
+            // H.264 B-frame reordering fails fragmented MP4 writing (-16341) across static-frame pauses;
+            // keep reordering on HEVC only and use low-latency I/P frames for H.264.
+            AVVideoAllowFrameReorderingKey: isHEVC
         ]
 
         if isHEVC {

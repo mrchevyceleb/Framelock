@@ -310,6 +310,7 @@ final class FixAudioWindowController {
             backing: .buffered,
             defer: false
         )
+        w.isReleasedWhenClosed = false
         w.title = "Fix Audio · Framelock"
         w.appearance = NSAppearance(named: .darkAqua)
         w.backgroundColor = NSColor(FLTheme.bg1)

@@ -182,6 +182,7 @@ final class FramelockAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             backing: .buffered,
             defer: false
         )
+        win.isReleasedWhenClosed = false
         win.title = "Framelock"
         win.titleVisibility = .hidden
         win.appearance = NSAppearance(named: .darkAqua)

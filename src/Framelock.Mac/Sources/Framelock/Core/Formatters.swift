@@ -70,7 +70,8 @@ enum Formatters {
         var candidate = dir.appendingPathComponent("\(baseName).\(ext)")
         var suffix = 2
         while FileManager.default.fileExists(atPath: candidate.path)
-            || FileManager.default.fileExists(atPath: AudioCompanion.path(for: candidate).path) {
+            || FileManager.default.fileExists(atPath: AudioCompanion.path(for: candidate).path)
+            || FileManager.default.fileExists(atPath: AudioCompanion.recordingPath(for: candidate).path) {
             candidate = dir.appendingPathComponent("\(baseName) (\(suffix)).\(ext)")
             suffix += 1
         }

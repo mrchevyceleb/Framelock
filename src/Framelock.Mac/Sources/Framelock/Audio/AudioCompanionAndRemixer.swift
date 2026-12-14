@@ -15,6 +15,12 @@ enum AudioCompanion {
         URL(fileURLWithPath: videoURL.path + ".audio.m4a")
     }
 
+    static func recordingPath(for videoURL: URL) -> URL {
+        let base = videoURL.deletingPathExtension().lastPathComponent
+        let ext = videoURL.pathExtension
+        return videoURL.deletingLastPathComponent().appendingPathComponent("\(base).recording.\(ext)")
+    }
+
     static func chaptersPath(for videoURL: URL) -> URL {
         videoURL.deletingPathExtension().appendingPathExtension("chapters.txt")
     }

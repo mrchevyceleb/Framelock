@@ -163,14 +163,12 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     private let queue = DispatchQueue(label: "com.framelock.mic", qos: .userInteractive)
     private let normalizer = PCMNormalizer()
     private var session: AVCaptureSession?
-    private var activeDevice: AVCaptureDevice?
     private var observers: [NSObjectProtocol] = []
 
     private let lock = NSLock()
     private var firstPacketContinuation: CheckedContinuation<Void, Error>?
     private var confirmed = false
     private var failed = false
-    private var lastPacketTime: CFTimeInterval = 0
 
     private(set) var deviceID: String = ""
     private(set) var deviceName: String = ""
@@ -180,13 +178,6 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
 
     var isCapturing: Bool {
         lock.withLock { confirmed && !failed }
-    }
-
-    var secondsSinceLastPacket: CFTimeInterval {
-        lock.withLock {
-            guard lastPacketTime > 0 else { return 0 }
-            return CACurrentMediaTime() - lastPacketTime
-        }
     }
 
     /// Attempts candidates in priority order (saved ID → saved name → default → any active mic),
@@ -245,14 +236,12 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         session.commitConfiguration()
 
         self.session = session
-        self.activeDevice = device
         self.deviceID = candidate.id
         self.deviceName = candidate.name
 
         lock.withLock {
             confirmed = false
             failed = false
-            lastPacketTime = 0
         }
 
         installDisconnectObservers(for: device, session: session)
@@ -328,12 +317,10 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
 
         session?.stopRunning()
         session = nil
-        activeDevice = nil
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let pending: CheckedContinuation<Void, Error>? = lock.withLock {
-            lastPacketTime = CACurrentMediaTime()
             if !confirmed {
                 confirmed = true
                 let c = firstPacketContinuation

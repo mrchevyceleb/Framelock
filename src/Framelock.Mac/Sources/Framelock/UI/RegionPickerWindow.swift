@@ -28,7 +28,6 @@ final class RegionPickerSession {
     let options: [AspectOption]
     var selectedOptionIndex: Int
     let topWindows: [WindowDescriptor]
-    private var finished = false
 
     static func pick(
         outputSize: (Int, Int)?,
@@ -146,19 +145,16 @@ final class RegionPickerSession {
     }
 
     func finish(_ result: RegionPickResult?) {
-        guard !finished else { return }
-        finished = true
-        let cb = completion
+        guard let cb = completion else { return }
         completion = nil
         for w in windows {
-            w.orderOut(nil)
             w.close()
         }
         windows.removeAll()
         if RegionPickerSession.activeSession === self {
             RegionPickerSession.activeSession = nil
         }
-        cb?(result)
+        cb(result)
     }
 
     func clampExact(cx: CGFloat, cy: CGFloat, w: Int, h: Int, display: DisplayDescriptor) -> CGRect {
@@ -183,6 +179,7 @@ private final class RegionOverlayWindow: NSWindow {
             backing: .buffered,
             defer: false
         )
+        self.isReleasedWhenClosed = false
         self.isOpaque = false
         self.backgroundColor = .clear
         self.level = .screenSaver

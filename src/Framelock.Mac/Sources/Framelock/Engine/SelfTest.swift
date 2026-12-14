@@ -253,12 +253,13 @@ enum SelfTest {
         let baseHostSec = 1000.0
         var hostOffsetSec = 0.0
 
-        // Generate 48kHz audio blocks synchronized with video frames
+        // Generate 48kHz audio blocks synchronized with video frames on the host clock
         let blockSize = AudioMixer.blockSize
         var audioSampleCursor: Int64 = 0
         func emitAudioUpTo(activeSeconds: Double) {
             let targetSamples = Int64((activeSeconds * Double(AudioMixer.sampleRate)).rounded())
             while audioSampleCursor + Int64(blockSize) <= targetSamples {
+                let blockStartActive = Double(audioSampleCursor) / Double(AudioMixer.sampleRate)
                 var d = [Float](repeating: 0, count: blockSize * 2)
                 var m = [Float](repeating: 0, count: blockSize * 2)
                 var mix = [Float](repeating: 0, count: blockSize * 2)
@@ -272,7 +273,7 @@ enum SelfTest {
                     mix[i * 2 + 1] = AudioMixer.softClip(ds + ms)
                 }
                 let block = AudioMixBlock(
-                    hostTime: CMTime(seconds: baseHostSec + activeSeconds + hostOffsetSec, preferredTimescale: 48_000),
+                    hostTime: CMTime(seconds: baseHostSec + blockStartActive + hostOffsetSec, preferredTimescale: 48_000),
                     frameCount: blockSize,
                     mix: mix,
                     desktop: d,
@@ -283,9 +284,12 @@ enum SelfTest {
             }
         }
 
+        var submittedFrames = 0
+        let midFrame = totalActiveFrames / 2
         for f in 0..<totalActiveFrames {
             if f == pauseFrame {
-                writer.pause()
+                let pauseHost = CMTime(seconds: baseHostSec + Double(f) / Double(fps) + hostOffsetSec, preferredTimescale: 60_000)
+                writer.pause(at: pauseHost)
                 // Add a marker while paused — must freeze at the pause timestamp!
                 let pausedMarker = writer.addMarker(label: "Marker 1")
                 say(String(format: "Paused & added Marker 1 at %.3fs; simulating %.1fs pause gap…", pausedMarker.timeSeconds, pauseGapSeconds))
@@ -296,11 +300,31 @@ enum SelfTest {
                     let pt = CMTime(seconds: baseHostSec + Double(f) / Double(fps) + Double(pStep) * 0.15, preferredTimescale: 60_000)
                     writer.appendVideoSync(pixelBuffer: dummy, hostTime: pt)
                 }
+                let pauseAudioBlock = AudioMixBlock(
+                    hostTime: CMTime(seconds: baseHostSec + Double(f) / Double(fps) + 0.5, preferredTimescale: 48_000),
+                    frameCount: blockSize,
+                    mix: [Float](repeating: 0.9, count: blockSize * 2),
+                    desktop: [Float](repeating: 0.9, count: blockSize * 2),
+                    mic: [Float](repeating: 0.9, count: blockSize * 2)
+                )
+                writer.appendAudioSync(block: pauseAudioBlock)
+
                 hostOffsetSec += pauseGapSeconds
                 let resumeHost = CMTime(seconds: baseHostSec + Double(f) / Double(fps) + hostOffsetSec, preferredTimescale: 60_000)
                 writer.resume(at: resumeHost)
+                // Push a stale block from the paused interval (simulating 80ms mixer buffer) — MUST be discarded!
+                let stalePreResume = AudioMixBlock(
+                    hostTime: CMTime(seconds: CMTimeGetSeconds(resumeHost) - 0.06, preferredTimescale: 48_000),
+                    frameCount: blockSize,
+                    mix: [Float](repeating: 0.9, count: blockSize * 2),
+                    desktop: [Float](repeating: 0.9, count: blockSize * 2),
+                    mic: [Float](repeating: 0.9, count: blockSize * 2)
+                )
+                writer.appendAudioSync(block: stalePreResume)
                 // Simulate 0.25s of narration over a completely static slide right after Resume (zero new video frames!)
                 emitAudioUpTo(activeSeconds: Double(f) / Double(fps) + 0.25)
+            } else if !pauseTest && f == midFrame {
+                _ = writer.addMarker(label: "Marker 1")
             }
 
             if f == Int(Double(totalActiveFrames) * 0.8) {
@@ -330,11 +354,12 @@ enum SelfTest {
             ) ?? src
 
             writer.appendVideoSync(pixelBuffer: composed, hostTime: hostTime)
+            submittedFrames += 1
             emitAudioUpTo(activeSeconds: activeSec + 1.0 / Double(fps))
         }
 
         let elapsed = CFAbsoluteTimeGetCurrent() - tStart
-        say(String(format: "Encoded %d frames in %.2fs (%.1f× realtime) via Apple VideoToolbox", totalActiveFrames, elapsed, Double(seconds) / max(0.01, elapsed)))
+        say(String(format: "Submitted %d frames in %.2fs (%.1f× realtime) via Apple VideoToolbox", submittedFrames, elapsed, Double(seconds) / max(0.01, elapsed)))
         return try await writer.finish()
     }
 

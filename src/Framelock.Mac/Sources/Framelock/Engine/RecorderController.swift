@@ -338,6 +338,11 @@ final class RecorderController: ObservableObject {
             )
 
             let writer = try RecordingWriter(config: writerConfig)
+            // Seed frame 0 immediately if preview is already live so starting on a static slide never drops narration!
+            let seedFrame = pipelineLock.withLock { latestCompositedBuffer }
+            if let seedFrame {
+                writer.appendVideo(pixelBuffer: seedFrame, hostTime: CMClockGetTime(CMClockGetHostTimeClock()))
+            }
             pipelineLock.withLock { activeWriter = writer }
             markerCount = 0
             elapsedSeconds = 0
@@ -479,12 +484,14 @@ final class RecorderController: ObservableObject {
         updateOutputInfo()
 
         let micChanged = old.micEnabled != newData.micEnabled || old.micDeviceID != newData.micDeviceID
+        let oldNeedsWebcam = old.sourceKind == .webcam || old.overlays.contains(where: { $0.kind == .webcam && $0.visible })
+        let newNeedsWebcam = newData.sourceKind == .webcam || newData.overlays.contains(where: { $0.kind == .webcam && $0.visible })
         let camChanged = old.webcamDeviceID != newData.webcamDeviceID
             || old.webcamWidth != newData.webcamWidth
             || old.webcamHeight != newData.webcamHeight
             || old.webcamFps != newData.webcamFps
-            || old.sourceKind != newData.sourceKind
-            || old.overlays != newData.overlays
+            || oldNeedsWebcam != newNeedsWebcam
+            || (newData.sourceKind == .webcam && old.fps != newData.fps)
         let captureChanged = old.sourceKind != newData.sourceKind
             || old.displayID != newData.displayID
             || old.windowID != newData.windowID
@@ -541,10 +548,12 @@ final class RecorderController: ObservableObject {
             }
             microphones = AudioDeviceCatalog.microphones()
         } catch {
+            let msg = error.localizedDescription
+            let changed = micWarning != msg
             micStatus = "Mic unavailable"
-            micWarning = error.localizedDescription
+            micWarning = msg
             micAlert = true
-            Log.warn("Mic unavailable: \(error.localizedDescription)")
+            if changed { Log.warn("Mic unavailable: \(msg)") }
         }
     }
 

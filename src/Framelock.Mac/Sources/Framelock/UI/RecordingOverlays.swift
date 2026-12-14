@@ -37,6 +37,7 @@ final class HUDPanelController {
             backing: .buffered,
             defer: false
         )
+        p.isReleasedWhenClosed = false
         p.contentViewController = hosting
         p.isOpaque = false
         p.backgroundColor = .clear
@@ -162,6 +163,7 @@ final class RegionBorderController {
             backing: .buffered,
             defer: false
         )
+        w.isReleasedWhenClosed = false
         w.isOpaque = false
         w.backgroundColor = .clear
         w.hasShadow = false
@@ -239,6 +241,7 @@ final class CountdownPanelController {
         }
 
         let w = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
         w.contentViewController = hosting
         w.isOpaque = false
         w.backgroundColor = .clear
@@ -312,6 +315,7 @@ final class ToastPanelController {
             backing: .buffered,
             defer: false
         )
+        p.isReleasedWhenClosed = false
         p.contentViewController = hosting
         p.isOpaque = false
         p.backgroundColor = .clear
