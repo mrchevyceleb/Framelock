@@ -41,7 +41,6 @@ final class RecordingWriter {
     enum State {
         case recording
         case paused
-        case resuming
         case finished
     }
 
@@ -66,6 +65,7 @@ final class RecordingWriter {
     private var pausedAccumulated: CMTime = .zero
     private var pauseCutoffFileTime: CMTime = .zero
     private var lastVideoFilePTS: CMTime = .invalid
+    private var lastVideoBuffer: CVPixelBuffer?
     private var frameCount: Int = 0
     private var writtenAudioFrames: Int64 = 0
     private var fadeInRemainingFrames: Int = 0
@@ -189,12 +189,37 @@ final class RecordingWriter {
         }
     }
 
-    func resume() {
+    /// Resumes immediately on the monotonic timeline so narration over a static slide is never dropped
+    /// waiting for ScreenCaptureKit to emit a new video frame.
+    func resume(at hostTime: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) {
         queue.sync {
             guard state == .paused else { return }
-            state = .resuming
             fadeInRemainingFrames = 240 // 5ms smooth click-free fade-in
-            Log.info("Recording resuming from \(String(format: "%.3f", CMTimeGetSeconds(pauseCutoffFileTime)))s")
+
+            if sessionStarted {
+                let elapsedHost = CMTimeSubtract(hostTime, startHostTime)
+                pausedAccumulated = CMTimeSubtract(elapsedHost, pauseCutoffFileTime)
+                let targetAudioFrames = Int64((CMTimeGetSeconds(pauseCutoffFileTime) * Double(AudioMixer.sampleRate)).rounded())
+                writtenAudioFrames = max(writtenAudioFrames, targetAudioFrames)
+                state = .recording
+
+                // Emit the held frame right at the resume boundary so video stays continuous over a static screen.
+                if let held = lastVideoBuffer,
+                   videoWriter.status == .writing,
+                   videoInput.isReadyForMoreMediaData {
+                    var resumePTS = pauseCutoffFileTime
+                    if lastVideoFilePTS.isValid && resumePTS <= lastVideoFilePTS {
+                        resumePTS = CMTimeAdd(lastVideoFilePTS, CMTime(value: 1, timescale: 60_000))
+                    }
+                    if pixelBufferAdaptor.append(held, withPresentationTime: resumePTS) {
+                        lastVideoFilePTS = resumePTS
+                        frameCount += 1
+                    }
+                }
+            } else {
+                state = .recording
+            }
+            Log.info("Recording resumed at \(String(format: "%.3f", CMTimeGetSeconds(pauseCutoffFileTime)))s")
         }
     }
 
@@ -218,11 +243,12 @@ final class RecordingWriter {
     }
 
     private func currentRecordedSecondsLocked() -> Double {
-        if state == .paused || state == .resuming {
+        if state == .paused {
             return max(0, CMTimeGetSeconds(pauseCutoffFileTime))
         }
-        guard lastVideoFilePTS.isValid else { return 0 }
-        return max(0, CMTimeGetSeconds(CMTimeAdd(lastVideoFilePTS, frameDuration)))
+        let videoSec = lastVideoFilePTS.isValid ? CMTimeGetSeconds(CMTimeAdd(lastVideoFilePTS, frameDuration)) : 0
+        let audioSec = Double(writtenAudioFrames) / Double(AudioMixer.sampleRate)
+        return max(0, max(videoSec, audioSec))
     }
 
     // MARK: - Media Append
@@ -237,7 +263,7 @@ final class RecordingWriter {
     func appendVideoSync(pixelBuffer: CVPixelBuffer, hostTime: CMTime) {
         let deadline = CFAbsoluteTimeGetCurrent() + 5.0
         while CFAbsoluteTimeGetCurrent() < deadline {
-            let ready = queue.sync { state != .recording && state != .resuming ? true : videoInput.isReadyForMoreMediaData }
+            let ready = queue.sync { state != .recording ? true : videoInput.isReadyForMoreMediaData }
             if ready { break }
             usleep(1000)
         }
@@ -247,7 +273,7 @@ final class RecordingWriter {
     }
 
     private func appendVideoLocked(pixelBuffer: CVPixelBuffer, hostTime: CMTime) {
-        guard state == .recording || state == .resuming else { return }
+        guard state == .recording else { return }
         guard videoWriter.status == .writing else {
             writerError = videoWriter.error?.localizedDescription ?? "Video writer stopped"
             return
@@ -262,19 +288,8 @@ final class RecordingWriter {
             sessionStarted = true
         }
 
-        var filePTS: CMTime
-        if state == .resuming {
-            // Exact continuation from pauseCutoffFileTime — zero frozen gap and strictly monotonic A/V PTS!
-            filePTS = pauseCutoffFileTime
-            let elapsedHost = CMTimeSubtract(hostTime, startHostTime)
-            pausedAccumulated = CMTimeSubtract(elapsedHost, filePTS)
-            let targetAudioFrames = Int64((CMTimeGetSeconds(filePTS) * Double(AudioMixer.sampleRate)).rounded())
-            writtenAudioFrames = max(writtenAudioFrames, targetAudioFrames)
-            state = .recording
-        } else {
-            filePTS = CMTimeSubtract(CMTimeSubtract(hostTime, startHostTime), pausedAccumulated)
-            if filePTS < .zero { filePTS = .zero }
-        }
+        var filePTS = CMTimeSubtract(CMTimeSubtract(hostTime, startHostTime), pausedAccumulated)
+        if filePTS < .zero { filePTS = .zero }
 
         // Strict monotonic PTS check (prevents AVAssetWriter rejection on identical timestamps)
         if lastVideoFilePTS.isValid && filePTS <= lastVideoFilePTS {
@@ -283,6 +298,7 @@ final class RecordingWriter {
 
         if pixelBufferAdaptor.append(pixelBuffer, withPresentationTime: filePTS) {
             lastVideoFilePTS = filePTS
+            lastVideoBuffer = pixelBuffer
             frameCount += 1
         } else if let err = videoWriter.error {
             writerError = err.localizedDescription
@@ -343,7 +359,22 @@ final class RecordingWriter {
     func finish() async throws -> RecordingResult {
         let snapshot: (frames: Int, duration: Double, markers: [ChapterMarker], err: String?, started: Bool) = queue.sync {
             state = .finished
-            let dur = lastVideoFilePTS.isValid ? CMTimeGetSeconds(CMTimeAdd(lastVideoFilePTS, frameDuration)) : 0
+            let videoDur = lastVideoFilePTS.isValid ? CMTimeGetSeconds(CMTimeAdd(lastVideoFilePTS, frameDuration)) : 0
+            let audioDur = Double(writtenAudioFrames) / Double(AudioMixer.sampleRate)
+            // Extend trailing static frame to audio end if narration continued over an unchanging screen.
+            if sessionStarted, audioDur > videoDur + 0.05,
+               let held = lastVideoBuffer,
+               videoWriter.status == .writing,
+               videoInput.isReadyForMoreMediaData {
+                let endPTS = CMTime(seconds: audioDur, preferredTimescale: 60_000)
+                if !lastVideoFilePTS.isValid || endPTS > lastVideoFilePTS {
+                    if pixelBufferAdaptor.append(held, withPresentationTime: endPTS) {
+                        lastVideoFilePTS = endPTS
+                        frameCount += 1
+                    }
+                }
+            }
+            let dur = max(videoDur, audioDur)
             videoInput.markAsFinished()
             mixAudioInput?.markAsFinished()
             companionDesktopInput?.markAsFinished()
@@ -357,10 +388,17 @@ final class RecordingWriter {
         }
 
         guard snapshot.started, snapshot.frames > 0, videoWriter.status == .completed else {
-            try? FileManager.default.removeItem(at: activeVideoURL)
-            if let cURL = companionURL { try? FileManager.default.removeItem(at: cURL) }
+            let fileSize = (try? FileManager.default.attributesOfItem(atPath: activeVideoURL.path)[.size] as? Int64) ?? 0
+            let recoverable = snapshot.started && snapshot.frames > 0 && fileSize >= 64 * 1024
+            if !recoverable {
+                try? FileManager.default.removeItem(at: activeVideoURL)
+                if let cURL = companionURL { try? FileManager.default.removeItem(at: cURL) }
+            }
             let underlying = (videoWriter.error as NSError?)?.userInfo[NSUnderlyingErrorKey].map { " (\($0))" } ?? ""
-            let msg = snapshot.err ?? ((videoWriter.error?.localizedDescription ?? "No video frames were recorded.") + underlying)
+            var msg = snapshot.err ?? ((videoWriter.error?.localizedDescription ?? "No video frames were recorded.") + underlying)
+            if recoverable {
+                msg += " Partial crash-safe recording kept at \(activeVideoURL.path)."
+            }
             throw NSError(domain: "Framelock", code: 32, userInfo: [NSLocalizedDescriptionKey: msg])
         }
 

@@ -22,7 +22,7 @@ if args.contains("--help") || args.contains("-h") {
         seconds=4 fps=60 w=1920 h=1080 codec=hevc|h264 container=mp4|mov
         pause=1 crashsafe=1 separate=1 remix=1 webcam=1 live=0|1
       Framelock --remixcheck=<video>   Verify Fix Audio remix on an existing recording
-      Framelock --version              Print version and exit
+      Framelock --version | -v         Print version and exit
     """)
     exit(0)
 }

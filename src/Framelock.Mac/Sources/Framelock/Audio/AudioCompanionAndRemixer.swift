@@ -179,9 +179,78 @@ struct RemixLevels: Equatable {
     var mic: Float = 1.0
 }
 
+/// Streams decoded 48 kHz stereo interleaved Float32 PCM in O(1) memory (~64 KB) for Fix Audio export & live preview.
+final class StreamingPCMTrack {
+    private let reader: AVAssetReader
+    private let output: AVAssetReaderTrackOutput
+    private var buffer: [Float] = []
+    private var head: Int = 0
+    private(set) var reachedEOF = false
+
+    init(asset: AVURLAsset, track: AVAssetTrack, startTime: CMTime = .zero) throws {
+        let r = try AVAssetReader(asset: asset)
+        if CMTimeCompare(startTime, .zero) > 0 {
+            r.timeRange = CMTimeRange(start: startTime, duration: .positiveInfinity)
+        }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: AudioMixer.sampleRate,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let o = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        r.add(o)
+        guard r.startReading() else {
+            throw AudioRemixer.RemixError.exportFailed(r.error?.localizedDescription ?? "Failed decoding audio track")
+        }
+        self.reader = r
+        self.output = o
+    }
+
+    func read(frames frameCount: Int, into dest: inout [Float]) -> Int {
+        let neededFloats = frameCount * 2
+        if dest.count != neededFloats { dest = [Float](repeating: 0, count: neededFloats) }
+
+        while !reachedEOF && (buffer.count - head) < neededFloats {
+            if let sb = output.copyNextSampleBuffer() {
+                if let block = CMSampleBufferGetDataBuffer(sb) {
+                    var length = 0
+                    var ptr: UnsafeMutablePointer<Int8>?
+                    if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &ptr) == noErr,
+                       let ptr, length > 0 {
+                        let count = length / MemoryLayout<Float>.size
+                        ptr.withMemoryRebound(to: Float.self, capacity: count) { fptr in
+                            buffer.append(contentsOf: UnsafeBufferPointer(start: fptr, count: count))
+                        }
+                    }
+                }
+            } else {
+                reachedEOF = true
+            }
+        }
+
+        let availFloats = min(neededFloats, buffer.count - head)
+        let gotFrames = availFloats / 2
+        for i in 0..<(gotFrames * 2) { dest[i] = buffer[head + i] }
+        for i in (gotFrames * 2)..<neededFloats { dest[i] = 0 }
+        head += gotFrames * 2
+        if head >= 32_768 {
+            buffer.removeFirst(head)
+            head = 0
+        }
+        return gotFrames
+    }
+
+    func cancel() {
+        reader.cancelReading()
+    }
+}
+
 /// Lossless video-passthrough audio rebalancer matching Framelock's Fix Audio feature.
-/// Video packets are copied bit-for-bit untouched; only the combined AAC mix track is rebuilt
-/// from the separate editing companion tracks (or single track) using SoftClip(d*gD + m*gM).
+/// Video packets are copied bit-for-bit untouched; audio is streamed and mixed in 1024-sample blocks (O(1) memory).
 enum AudioRemixer {
     enum RemixError: LocalizedError {
         case noAudioTracks
@@ -233,37 +302,28 @@ enum AudioRemixer {
             try? FileManager.default.removeItem(at: tempCompanion)
         }
 
-        // 1. Decode separate tracks (or single mix track) into 48 kHz stereo Float32 and mix with SoftClip.
-        let mixedSamples: [Float]
+        // Open streaming PCM readers (separate desktop+mic companion or single track) — O(1) RAM!
+        let desktopStream: StreamingPCMTrack
+        let micStream: StreamingPCMTrack?
         if let compURL = info.companionAudioURL, info.hasSeparateTracks {
             let compAsset = AVURLAsset(url: compURL)
             let tracks = try await compAsset.loadTracks(withMediaType: .audio)
             guard tracks.count >= 2 else { throw RemixError.noAudioTracks }
-            let desktopPCM = try await decodeTrackToStereo48k(asset: compAsset, track: tracks[0])
-            let micPCM = try await decodeTrackToStereo48k(asset: compAsset, track: tracks[1])
-            let count = max(desktopPCM.count, micPCM.count)
-            var out = [Float](repeating: 0, count: count)
-            for i in 0..<count {
-                let d = i < desktopPCM.count ? desktopPCM[i] : 0
-                let m = i < micPCM.count ? micPCM[i] : 0
-                out[i] = AudioMixer.softClip(d * levels.desktop + m * levels.mic)
-            }
-            mixedSamples = out
+            desktopStream = try StreamingPCMTrack(asset: compAsset, track: tracks[0])
+            micStream = try StreamingPCMTrack(asset: compAsset, track: tracks[1])
         } else {
-            let mainAsset = AVURLAsset(url: input)
-            let tracks = try await mainAsset.loadTracks(withMediaType: .audio)
+            let mainAudioAsset = AVURLAsset(url: input)
+            let tracks = try await mainAudioAsset.loadTracks(withMediaType: .audio)
             guard let only = tracks.first else { throw RemixError.noAudioTracks }
-            let pcm = try await decodeTrackToStereo48k(asset: mainAsset, track: only)
-            let g = levels.desktop
-            if g <= 1.0 {
-                mixedSamples = pcm.map { $0 * g }
-            } else {
-                mixedSamples = pcm.map { AudioMixer.softClip($0 * g) }
-            }
+            desktopStream = try StreamingPCMTrack(asset: mainAudioAsset, track: only)
+            micStream = nil
         }
-        progress?(0.35)
+        defer {
+            desktopStream.cancel()
+            micStream?.cancel()
+        }
 
-        // 2. Remux video untouched (passthrough!) + encode rebuilt stereo AAC mix + copy chapters.
+        // Remux video + chapters untouched (passthrough!) while streaming rebuilt stereo AAC mix.
         let mainAsset = AVURLAsset(url: input)
         let reader = try AVAssetReader(asset: mainAsset)
         let writer = try AVAssetWriter(outputURL: tempVideo, fileType: fileType)
@@ -329,7 +389,7 @@ enum AudioRemixer {
             if let vOut = videoOutput, let vIn = videoInput {
                 group.addTask {
                     try await Self.pumpPassthrough(from: vOut, to: vIn, totalSeconds: totalSec) { p in
-                        progress?(0.35 + p * 0.45)
+                        progress?(p * 0.5)
                     }
                 }
             }
@@ -339,8 +399,14 @@ enum AudioRemixer {
                 }
             }
             group.addTask {
-                try await Self.pumpAudio(samples: mixedSamples, to: audioInput, maxSeconds: info.hasVideo ? info.durationSeconds : nil) { p in
-                    progress?(0.80 + p * 0.18)
+                try await Self.pumpStreamingAudio(
+                    desktop: desktopStream,
+                    mic: micStream,
+                    levels: levels,
+                    to: audioInput,
+                    maxSeconds: info.hasVideo ? info.durationSeconds : nil
+                ) { p in
+                    progress?(0.5 + p * 0.48)
                 }
             }
             try await group.waitForAll()
@@ -388,33 +454,13 @@ enum AudioRemixer {
     }
 
     static func decodeTrackToStereo48k(asset: AVURLAsset, track: AVAssetTrack) async throws -> [Float] {
-        let reader = try AVAssetReader(asset: asset)
-        let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: AudioMixer.sampleRate,
-            AVNumberOfChannelsKey: 2,
-            AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false
-        ]
-        let out = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
-        reader.add(out)
-        guard reader.startReading() else {
-            throw RemixError.exportFailed(reader.error?.localizedDescription ?? "Failed decoding audio track")
-        }
+        let stream = try StreamingPCMTrack(asset: asset, track: track)
+        var chunk = [Float](repeating: 0, count: 4096 * 2)
         var all: [Float] = []
-        while let sb = out.copyNextSampleBuffer() {
-            guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
-            var length = 0
-            var dataPtr: UnsafeMutablePointer<Int8>?
-            if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &dataPtr) == noErr,
-               let dataPtr, length > 0 {
-                let floatCount = length / MemoryLayout<Float>.size
-                dataPtr.withMemoryRebound(to: Float.self, capacity: floatCount) { ptr in
-                    all.append(contentsOf: UnsafeBufferPointer(start: ptr, count: floatCount))
-                }
-            }
+        while true {
+            let got = stream.read(frames: 4096, into: &chunk)
+            if got == 0 { break }
+            all.append(contentsOf: chunk.prefix(got * 2))
         }
         return all
     }
@@ -454,37 +500,61 @@ enum AudioRemixer {
         }
     }
 
-    private static func pumpAudio(
-        samples: [Float],
+    private static func pumpStreamingAudio(
+        desktop: StreamingPCMTrack,
+        mic: StreamingPCMTrack?,
+        levels: RemixLevels,
         to input: AVAssetWriterInput,
         maxSeconds: Double?,
         onProgress: ((Double) -> Void)?
     ) async throws {
+        nonisolated(unsafe) let dStream = desktop
+        nonisolated(unsafe) let mStream = mic
         nonisolated(unsafe) let writerIn = input
-        let totalFrames: Int
-        if let maxSeconds, maxSeconds > 0 {
-            totalFrames = min(samples.count / 2, Int((maxSeconds * Double(AudioMixer.sampleRate)).rounded()))
-        } else {
-            totalFrames = samples.count / 2
-        }
+
+        let maxFrames = maxSeconds.map { Int(($0 * Double(AudioMixer.sampleRate)).rounded()) } ?? Int.max
         let block = AudioMixer.blockSize
         var frameOffset = 0
+        var dBuf = [Float](repeating: 0, count: block * 2)
+        var mBuf = [Float](repeating: 0, count: block * 2)
+        var mixBuf = [Float](repeating: 0, count: block * 2)
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let q = DispatchQueue(label: "com.framelock.remix.audio")
             var done = false
             writerIn.requestMediaDataWhenReady(on: q) {
                 while !done && writerIn.isReadyForMoreMediaData {
-                    if frameOffset >= totalFrames {
+                    if frameOffset >= maxFrames {
                         done = true
                         writerIn.markAsFinished()
                         cont.resume(returning: ())
                         return
                     }
-                    let count = min(block, totalFrames - frameOffset)
-                    let slice = Array(samples[(frameOffset * 2)..<((frameOffset + count) * 2)])
+                    let want = min(block, maxFrames - frameOffset)
+                    let dGot = dStream.read(frames: want, into: &dBuf)
+                    let mGot = mStream?.read(frames: want, into: &mBuf) ?? 0
+                    let count = max(dGot, mGot)
+                    if count == 0 {
+                        done = true
+                        writerIn.markAsFinished()
+                        cont.resume(returning: ())
+                        return
+                    }
+
+                    let sampleCount = count * 2
+                    if mixBuf.count != sampleCount { mixBuf = [Float](repeating: 0, count: sampleCount) }
+                    if mStream != nil {
+                        for i in 0..<sampleCount {
+                            mixBuf[i] = AudioMixer.softClip(dBuf[i] * levels.desktop + mBuf[i] * levels.mic)
+                        }
+                    } else if levels.desktop <= 1.0 {
+                        for i in 0..<sampleCount { mixBuf[i] = dBuf[i] * levels.desktop }
+                    } else {
+                        for i in 0..<sampleCount { mixBuf[i] = AudioMixer.softClip(dBuf[i] * levels.desktop) }
+                    }
+
                     let pts = CMTime(value: CMTimeValue(frameOffset), timescale: CMTimeScale(AudioMixer.sampleRate))
-                    if let sb = AudioMixer.makeSampleBuffer(from: slice, pts: pts) {
+                    if let sb = AudioMixer.makeSampleBuffer(from: mixBuf, pts: pts) {
                         if !writerIn.append(sb) {
                             done = true
                             writerIn.markAsFinished()
@@ -493,14 +563,16 @@ enum AudioRemixer {
                         }
                     }
                     frameOffset += count
-                    onProgress?(Double(frameOffset) / Double(max(1, totalFrames)))
+                    if maxFrames < Int.max {
+                        onProgress?(min(1.0, Double(frameOffset) / Double(max(1, maxFrames))))
+                    }
                 }
             }
         }
     }
 }
 
-/// Interactive dual-track live preview player for the Fix Audio window.
+/// O(1)-memory streaming dual-track live preview player for the Fix Audio window.
 final class RemixPreviewPlayer: ObservableObject {
     @Published var isPlaying = false
     @Published var currentTime: Double = 0
@@ -508,14 +580,28 @@ final class RemixPreviewPlayer: ObservableObject {
     @Published var desktopLevel: Float = 0
     @Published var micLevel: Float = 0
 
-    private var desktopPCM: [Float] = []
-    private var micPCM: [Float] = []
+    private var sourceAsset: AVURLAsset?
+    private var desktopTrack: AVAssetTrack?
+    private var micTrack: AVAssetTrack?
     private var hasSeparate = false
+
+    private let decodeQueue = DispatchQueue(label: "com.framelock.remix.preview", qos: .userInitiated)
+    private var desktopStream: StreamingPCMTrack?
+    private var micStream: StreamingPCMTrack?
+    private var decodeTimer: DispatchSourceTimer?
+
+    // Small 1.5s stereo ring buffer (~576 KB total regardless of recording length!)
+    private let ringCapacity = AudioMixer.sampleRate * 3 / 2
+    private var dRing: [Float]
+    private var mRing: [Float]
+    private var ringRead: Int = 0
+    private var ringWrite: Int = 0
+    private var streamEOF = false
 
     private let engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
     private let stateLock = NSLock()
-    private var readFrame: Int = 0
+    private var playFrame: Int = 0
     private var totalFrames: Int = 0
     private var desktopGain: Float = 1.0
     private var micGain: Float = 1.0
@@ -523,32 +609,40 @@ final class RemixPreviewPlayer: ObservableObject {
     private var latestMicPeak: Float = 0
     private var uiTimer: Timer?
 
+    init() {
+        self.dRing = [Float](repeating: 0, count: ringCapacity * 2)
+        self.mRing = [Float](repeating: 0, count: ringCapacity * 2)
+    }
+
     func load(url: URL, info: MediaInfo) async throws {
         if let compURL = info.companionAudioURL, info.hasSeparateTracks {
-            let compAsset = AVURLAsset(url: compURL)
-            let tracks = try await compAsset.loadTracks(withMediaType: .audio)
+            let asset = AVURLAsset(url: compURL)
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
             guard tracks.count >= 2 else { throw AudioRemixer.RemixError.noAudioTracks }
-            desktopPCM = try await AudioRemixer.decodeTrackToStereo48k(asset: compAsset, track: tracks[0])
-            micPCM = try await AudioRemixer.decodeTrackToStereo48k(asset: compAsset, track: tracks[1])
+            sourceAsset = asset
+            desktopTrack = tracks[0]
+            micTrack = tracks[1]
             hasSeparate = true
         } else {
-            let mainAsset = AVURLAsset(url: url)
-            let tracks = try await mainAsset.loadTracks(withMediaType: .audio)
+            let asset = AVURLAsset(url: url)
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
             guard let only = tracks.first else { throw AudioRemixer.RemixError.noAudioTracks }
-            desktopPCM = try await AudioRemixer.decodeTrackToStereo48k(asset: mainAsset, track: only)
-            micPCM = []
+            sourceAsset = asset
+            desktopTrack = only
+            micTrack = nil
             hasSeparate = false
         }
 
-        let frames = max(desktopPCM.count / 2, micPCM.count / 2)
+        let durSec = max(0.01, info.durationSeconds)
         stateLock.withLock {
-            totalFrames = frames
-            readFrame = 0
+            totalFrames = Int((durSec * Double(AudioMixer.sampleRate)).rounded())
+            playFrame = 0
         }
         await MainActor.run {
-            duration = Double(frames) / Double(AudioMixer.sampleRate)
+            duration = durSec
             currentTime = 0
         }
+        resetStreams(atSeconds: 0)
         setupEngine()
     }
 
@@ -561,23 +655,18 @@ final class RemixPreviewPlayer: ObservableObject {
 
     func seek(to seconds: Double) {
         let clamped = max(0, min(seconds, duration))
-        stateLock.withLock {
-            readFrame = Int((clamped * Double(AudioMixer.sampleRate)).rounded())
-        }
+        resetStreams(atSeconds: clamped)
         currentTime = clamped
     }
 
     func togglePlay() {
-        if isPlaying {
-            pause()
-        } else {
-            play()
-        }
+        if isPlaying { pause() } else { play() }
     }
 
     func play() {
-        let atEnd = stateLock.withLock { readFrame >= totalFrames }
+        let atEnd = stateLock.withLock { playFrame >= totalFrames }
         if atEnd { seek(to: 0) }
+        startDecodePump()
         try? engine.start()
         isPlaying = true
         startUITimer()
@@ -585,6 +674,8 @@ final class RemixPreviewPlayer: ObservableObject {
 
     func pause() {
         engine.pause()
+        decodeTimer?.cancel()
+        decodeTimer = nil
         isPlaying = false
         uiTimer?.invalidate()
         uiTimer = nil
@@ -595,12 +686,81 @@ final class RemixPreviewPlayer: ObservableObject {
     func stop() {
         pause()
         engine.stop()
+        decodeQueue.sync {
+            desktopStream?.cancel()
+            micStream?.cancel()
+            desktopStream = nil
+            micStream = nil
+        }
+    }
+
+    private func resetStreams(atSeconds seconds: Double) {
+        let startFrame = Int((seconds * Double(AudioMixer.sampleRate)).rounded())
+        decodeQueue.sync {
+            desktopStream?.cancel()
+            micStream?.cancel()
+            desktopStream = nil
+            micStream = nil
+
+            let startCM = CMTime(seconds: seconds, preferredTimescale: CMTimeScale(AudioMixer.sampleRate))
+            if let asset = sourceAsset, let dTrack = desktopTrack {
+                desktopStream = try? StreamingPCMTrack(asset: asset, track: dTrack, startTime: startCM)
+                if let mTrack = micTrack {
+                    micStream = try? StreamingPCMTrack(asset: asset, track: mTrack, startTime: startCM)
+                }
+            }
+            stateLock.withLock {
+                playFrame = startFrame
+                ringRead = 0
+                ringWrite = 0
+                streamEOF = false
+            }
+            refillRingLocked()
+        }
+    }
+
+    private func startDecodePump() {
+        decodeTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: decodeQueue)
+        t.schedule(deadline: .now(), repeating: .milliseconds(25))
+        t.setEventHandler { [weak self] in
+            self?.refillRingLocked()
+        }
+        decodeTimer = t
+        t.resume()
+    }
+
+    private func refillRingLocked() {
+        guard let dStream = desktopStream else { return }
+        let chunkFrames = 2048
+        var dTmp = [Float](repeating: 0, count: chunkFrames * 2)
+        var mTmp = [Float](repeating: 0, count: chunkFrames * 2)
+
+        while true {
+            let freeFrames = stateLock.withLock { ringCapacity - (ringWrite - ringRead) }
+            if freeFrames < chunkFrames { break }
+            let dGot = dStream.read(frames: chunkFrames, into: &dTmp)
+            let mGot = micStream?.read(frames: chunkFrames, into: &mTmp) ?? 0
+            let got = max(dGot, mGot)
+            if got == 0 {
+                stateLock.withLock { streamEOF = true }
+                break
+            }
+            stateLock.withLock {
+                for i in 0..<got {
+                    let slot = (ringWrite + i) % ringCapacity
+                    dRing[slot * 2] = dTmp[i * 2]
+                    dRing[slot * 2 + 1] = dTmp[i * 2 + 1]
+                    mRing[slot * 2] = mTmp[i * 2]
+                    mRing[slot * 2 + 1] = mTmp[i * 2 + 1]
+                }
+                ringWrite += got
+            }
+        }
     }
 
     private func setupEngine() {
-        if let existing = sourceNode {
-            engine.detach(existing)
-        }
+        if let existing = sourceNode { engine.detach(existing) }
         let format = AVAudioFormat(standardFormatWithSampleRate: Double(AudioMixer.sampleRate), channels: 2)!
         let node = AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
             guard let self else { return noErr }
@@ -609,38 +769,34 @@ final class RemixPreviewPlayer: ObservableObject {
                   let outL = abl[0].mData?.assumingMemoryBound(to: Float.self),
                   let outR = abl[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
 
-            let (start, total, gD, gM) = self.stateLock.withLock {
-                let s = self.readFrame
-                let advance = min(Int(frameCount), max(0, self.totalFrames - s))
-                self.readFrame = s + advance
-                return (s, self.totalFrames, self.desktopGain, self.micGain)
-            }
-
             var dPeak: Float = 0
             var mPeak: Float = 0
-            for i in 0..<Int(frameCount) {
-                let idx = start + i
-                if idx >= total {
-                    outL[i] = 0
-                    outR[i] = 0
-                    continue
-                }
-                let si = idx * 2
-                let dL = si + 1 < self.desktopPCM.count ? self.desktopPCM[si] * gD : 0
-                let dR = si + 1 < self.desktopPCM.count ? self.desktopPCM[si + 1] * gD : 0
-                let mL = self.hasSeparate && si + 1 < self.micPCM.count ? self.micPCM[si] * gM : 0
-                let mR = self.hasSeparate && si + 1 < self.micPCM.count ? self.micPCM[si + 1] * gM : 0
-                dPeak = max(dPeak, max(abs(dL), abs(dR)))
-                mPeak = max(mPeak, max(abs(mL), abs(mR)))
-                if self.hasSeparate || gD > 1.0 {
-                    outL[i] = AudioMixer.softClip(dL + mL)
-                    outR[i] = AudioMixer.softClip(dR + mR)
-                } else {
-                    outL[i] = dL
-                    outR[i] = dR
-                }
-            }
             self.stateLock.withLock {
+                let gD = self.desktopGain
+                let gM = self.micGain
+                for i in 0..<Int(frameCount) {
+                    if self.ringRead < self.ringWrite {
+                        let slot = self.ringRead % self.ringCapacity
+                        let dL = self.dRing[slot * 2] * gD
+                        let dR = self.dRing[slot * 2 + 1] * gD
+                        let mL = self.hasSeparate ? self.mRing[slot * 2] * gM : 0
+                        let mR = self.hasSeparate ? self.mRing[slot * 2 + 1] * gM : 0
+                        self.ringRead += 1
+                        self.playFrame += 1
+                        dPeak = max(dPeak, max(abs(dL), abs(dR)))
+                        mPeak = max(mPeak, max(abs(mL), abs(mR)))
+                        if self.hasSeparate || gD > 1.0 {
+                            outL[i] = AudioMixer.softClip(dL + mL)
+                            outR[i] = AudioMixer.softClip(dR + mR)
+                        } else {
+                            outL[i] = dL
+                            outR[i] = dR
+                        }
+                    } else {
+                        outL[i] = 0
+                        outR[i] = 0
+                    }
+                }
                 self.latestDesktopPeak = max(self.latestDesktopPeak, dPeak)
                 self.latestMicPeak = max(self.latestMicPeak, mPeak)
             }
@@ -655,17 +811,17 @@ final class RemixPreviewPlayer: ObservableObject {
         uiTimer?.invalidate()
         uiTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self else { return }
-            let (frame, total, dPeak, mPeak) = self.stateLock.withLock {
+            let (frame, total, eof, empty, dPeak, mPeak) = self.stateLock.withLock {
                 let dp = self.latestDesktopPeak
                 let mp = self.latestMicPeak
                 self.latestDesktopPeak = 0
                 self.latestMicPeak = 0
-                return (self.readFrame, self.totalFrames, dp, mp)
+                return (self.playFrame, self.totalFrames, self.streamEOF, self.ringRead >= self.ringWrite, dp, mp)
             }
             self.currentTime = Double(frame) / Double(AudioMixer.sampleRate)
             self.desktopLevel = max(dPeak, self.desktopLevel * 0.8)
             self.micLevel = max(mPeak, self.micLevel * 0.8)
-            if frame >= total {
+            if frame >= total || (eof && empty) {
                 self.pause()
             }
         }

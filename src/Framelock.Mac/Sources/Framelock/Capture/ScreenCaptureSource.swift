@@ -14,7 +14,6 @@ struct ScreenCaptureConfig: Equatable {
     let fps: Int
     let showCursor: Bool
     let captureSystemAudio: Bool
-    let desktopAudioMode: DesktopAudioMode
     let hideFramelockWindows: Bool
 }
 

@@ -22,6 +22,7 @@ final class RegionPickerSession {
         var isExact: Bool { exactW > 0 && exactH > 0 }
     }
 
+    private static var activeSession: RegionPickerSession?
     private var windows: [RegionOverlayWindow] = []
     private var completion: ((RegionPickResult?) -> Void)?
     let options: [AspectOption]
@@ -35,9 +36,11 @@ final class RegionPickerSession {
         lastPhysicalRect: CGRect?,
         completion: @escaping (RegionPickResult?) -> Void
     ) {
+        activeSession?.finish(nil)
         let displays = DisplayDescriptor.enumerateAll()
         guard !displays.isEmpty else { completion(nil); return }
         let session = RegionPickerSession(displays: displays, outputSize: outputSize, completion: completion)
+        activeSession = session
         session.present(displays: displays, lastDisplayID: lastDisplayID, lastPhysicalRect: lastPhysicalRect)
     }
 
@@ -147,6 +150,9 @@ final class RegionPickerSession {
             w.close()
         }
         windows.removeAll()
+        if RegionPickerSession.activeSession === self {
+            RegionPickerSession.activeSession = nil
+        }
         cb?(result)
     }
 

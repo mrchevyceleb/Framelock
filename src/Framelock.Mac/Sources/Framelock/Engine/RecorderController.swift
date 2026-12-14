@@ -496,7 +496,6 @@ final class RecorderController: ObservableObject {
             || old.regionHeight != newData.regionHeight
             || old.captureCursor != newData.captureCursor
             || old.desktopAudioEnabled != newData.desktopAudioEnabled
-            || old.desktopAudioMode != newData.desktopAudioMode
             || old.hideAppFromCapture != newData.hideAppFromCapture
             || old.fps != newData.fps
             || old.outputWidth != newData.outputWidth
@@ -611,7 +610,6 @@ final class RecorderController: ObservableObject {
             fps: settings.fps,
             showCursor: settings.captureCursor,
             captureSystemAudio: settings.desktopAudioEnabled,
-            desktopAudioMode: settings.desktopAudioMode,
             hideFramelockWindows: settings.hideAppFromCapture
         )
 

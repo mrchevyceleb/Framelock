@@ -51,19 +51,6 @@ enum ContainerFormat: String, Codable, CaseIterable, Identifiable {
     var fileExtension: String { rawValue.lowercased() }
 }
 
-enum DesktopAudioMode: String, Codable, CaseIterable, Identifiable {
-    case allSystem = "AllSystem"
-    case capturedApp = "CapturedApp"
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .allSystem: return "Everything you hear"
-        case .capturedApp: return "Only the recorded window's app"
-        }
-    }
-}
-
 enum OverlayKind: String, Codable, CaseIterable {
     case webcam = "Webcam"
     case text = "Text"
@@ -139,7 +126,6 @@ struct AppSettingsData: Codable, Equatable {
 
     // Audio
     var desktopAudioEnabled: Bool = true
-    var desktopAudioMode: DesktopAudioMode = .allSystem
     var desktopVolume: Double = 1.0
     var desktopMuted: Bool = false
 
@@ -215,14 +201,8 @@ final class SettingsStore: ObservableObject {
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             guard let bytes = try? enc.encode(snapshot) else { return }
-            let tmp = targetURL.appendingPathExtension("tmp")
-            do {
-                try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try bytes.write(to: tmp, options: .atomic)
-                _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tmp)
-            } catch {
-                try? bytes.write(to: targetURL, options: .atomic)
-            }
+            try? FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? bytes.write(to: targetURL, options: .atomic)
         }
         saveWorkItem = work
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35, execute: work)

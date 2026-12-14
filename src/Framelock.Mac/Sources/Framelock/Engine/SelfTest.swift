@@ -297,7 +297,10 @@ enum SelfTest {
                     writer.appendVideoSync(pixelBuffer: dummy, hostTime: pt)
                 }
                 hostOffsetSec += pauseGapSeconds
-                writer.resume()
+                let resumeHost = CMTime(seconds: baseHostSec + Double(f) / Double(fps) + hostOffsetSec, preferredTimescale: 60_000)
+                writer.resume(at: resumeHost)
+                // Simulate 0.25s of narration over a completely static slide right after Resume (zero new video frames!)
+                emitAudioUpTo(activeSeconds: Double(f) / Double(fps) + 0.25)
             }
 
             if f == Int(Double(totalActiveFrames) * 0.8) {
@@ -305,6 +308,10 @@ enum SelfTest {
             }
 
             let activeSec = Double(f) / Double(fps)
+            // Skip video frames during the 0.25s static-slide narration window right after Resume
+            if pauseTest && f >= pauseFrame && f < pauseFrame + fps / 4 {
+                continue
+            }
             let hostTime = CMTime(seconds: baseHostSec + activeSec + hostOffsetSec, preferredTimescale: 60_000)
             guard let src = makePatternBuffer(width: writerConfig.width, height: writerConfig.height, frameIndex: f, accentR: 0.36, accentG: 0.55, accentB: 1.0) else {
                 throw NSError(domain: "SelfTest", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed allocating test pixel buffer"])
@@ -376,7 +383,6 @@ enum SelfTest {
             fps: writerConfig.fps,
             showCursor: true,
             captureSystemAudio: true,
-            desktopAudioMode: .allSystem,
             hideFramelockWindows: true
         ))
 
