@@ -116,11 +116,10 @@ final class RecorderController: ObservableObject {
         refreshDevices()
         audioMixer.updateControls(makeAudioControls(settings))
         audioMixer.start()
-        Task {
-            await syncMicrophone()
-            await syncWebcam()
-            await syncScreenCapture()
-        }
+        // Launch capture subsystems concurrently so one permission prompt or slow device never stalls preview.
+        Task { await syncScreenCapture() }
+        Task { await syncMicrophone() }
+        Task { await syncWebcam() }
     }
 
     func shutdown() {

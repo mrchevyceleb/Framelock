@@ -192,6 +192,10 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     /// Attempts candidates in priority order (saved ID → saved name → default → any active mic),
     /// confirming each actually delivers audio packets before accepting it.
     func start(savedID: String?, savedName: String?) async throws -> (id: String, name: String) {
+        let available = AudioDeviceCatalog.microphones()
+        let candidates = AudioDeviceCatalog.resolveCandidates(savedID: savedID, savedName: savedName, available: available)
+        guard !candidates.isEmpty else { throw MicError.noActiveMicrophone }
+
         let auth = AVCaptureDevice.authorizationStatus(for: .audio)
         if auth == .denied || auth == .restricted {
             throw MicError.permissionDenied
@@ -200,10 +204,6 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             let granted = await AVCaptureDevice.requestAccess(for: .audio)
             if !granted { throw MicError.permissionDenied }
         }
-
-        let available = AudioDeviceCatalog.microphones()
-        let candidates = AudioDeviceCatalog.resolveCandidates(savedID: savedID, savedName: savedName, available: available)
-        guard !candidates.isEmpty else { throw MicError.noActiveMicrophone }
 
         var lastError: Error = MicError.noActiveMicrophone
         for candidate in candidates {

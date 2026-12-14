@@ -61,9 +61,14 @@ final class RegionPickerSession {
         }
         self.options = opts
 
-        // Default to the exact output size if a monitor can hold it 1:1 (zero scaling distortion!)
+        // Default to the exact output size if a monitor can hold it 1:1; otherwise pick the largest fitting
+        // exact 16:9 preset (e.g. 1440p 2560×1440 on a 5120×1440 ultrawide) for instant zero-scaling capture.
         if let (ow, oh) = outputSize,
            let idx = opts.firstIndex(where: { $0.exactW == ow && $0.exactH == oh && displays.contains(where: { d in ow <= d.pixelWidth && oh <= d.pixelHeight }) }) {
+            self.selectedOptionIndex = idx
+        } else if let idx = opts.firstIndex(where: { opt in
+            opt.isExact && opt.exactW > opt.exactH && displays.contains(where: { d in opt.exactW <= d.pixelWidth && opt.exactH <= d.pixelHeight })
+        }) {
             self.selectedOptionIndex = idx
         } else {
             self.selectedOptionIndex = 0
@@ -209,7 +214,7 @@ private final class RegionCanvasView: NSView {
     private var startSel: CGRect = .zero
     private var moved = false
 
-    private let toolbarStack = NSStackView()
+    private var toolbarBox: NSView?
     private var optionButtons: [NSButton] = []
     private let actionsContainer = NSView()
     private let confirmButton = NSButton(title: "Record this area", target: nil, action: nil)
@@ -289,6 +294,7 @@ private final class RegionCanvasView: NSView {
         box.addSubview(vStack)
         box.translatesAutoresizingMaskIntoConstraints = false
         addSubview(box)
+        self.toolbarBox = box
         NSLayoutConstraint.activate([
             vStack.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
             vStack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -10),
@@ -398,6 +404,8 @@ private final class RegionCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
+        if let tb = toolbarBox, tb.frame.contains(pt) { return }
+        if !actionsContainer.isHidden, actionsContainer.frame.contains(pt) { return }
         let px = ptToPx(pt)
         if event.clickCount == 2, let s = selectionPx, s.contains(px) {
             confirmSelection()

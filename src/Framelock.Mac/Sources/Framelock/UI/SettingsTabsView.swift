@@ -24,31 +24,31 @@ struct SettingsTabsPanel: View {
     var body: some View {
         FLCard(padding: 12) {
             VStack(spacing: 12) {
-                // Clean pill tab bar
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(SettingsTab.allCases) { tab in
-                            Button {
-                                selectedTab = tab
-                                if tab == .recordings {
-                                    library.refresh(folder: store.data.outputFolder)
-                                }
-                            } label: {
-                                Text(tab.rawValue)
-                                    .font(.system(size: 12, weight: selectedTab == tab ? .semibold : .medium))
-                                    .foregroundColor(selectedTab == tab ? FLTheme.text : FLTheme.textDim)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(selectedTab == tab ? FLTheme.bg4 : Color.clear)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                // Clean pill tab bar — compact sizing so all 7 tabs fit cleanly in the 410pt studio panel
+                HStack(spacing: 2) {
+                    ForEach(SettingsTab.allCases) { tab in
+                        Button {
+                            selectedTab = tab
+                            if tab == .recordings {
+                                library.refresh(folder: store.data.outputFolder)
                             }
-                            .buttonStyle(.plain)
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.system(size: 11, weight: selectedTab == tab ? .semibold : .medium))
+                                .foregroundColor(selectedTab == tab ? FLTheme.text : FLTheme.textDim)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 5)
+                                .background(selectedTab == tab ? FLTheme.bg4 : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .lineLimit(1)
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(3)
-                    .background(FLTheme.bg2)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
+                .padding(3)
+                .frame(maxWidth: .infinity)
+                .background(FLTheme.bg2)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 // Active tab content
                 Group {

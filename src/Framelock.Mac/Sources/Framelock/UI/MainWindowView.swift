@@ -7,8 +7,22 @@ struct MainWindowView: View {
     @ObservedObject var library: RecordingsLibrary
     let onFixAudio: (URL) -> Void
 
-    @State private var selectedTab: SettingsTab = .output
+    @State private var selectedTab: SettingsTab
     @State private var selectedOverlayID: String?
+
+    init(
+        recorder: RecorderController,
+        store: SettingsStore,
+        library: RecordingsLibrary,
+        initialTab: SettingsTab = .output,
+        onFixAudio: @escaping (URL) -> Void
+    ) {
+        self.recorder = recorder
+        self.store = store
+        self.library = library
+        self._selectedTab = State(initialValue: initialTab)
+        self.onFixAudio = onFixAudio
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -31,13 +45,13 @@ struct MainWindowView: View {
                     selectedOverlayID: $selectedOverlayID,
                     onFixAudio: onFixAudio
                 )
-                .frame(width: 410)
+                .frame(width: 430)
             }
             .padding(14)
         }
         .background(FLTheme.bg0)
         .preferredColorScheme(.dark)
-        .frame(minWidth: 1080, minHeight: 680)
+        .frame(minWidth: 1080, idealWidth: 1320, minHeight: 680, idealHeight: 820)
     }
 
     // MARK: - Top Header Bar
@@ -74,7 +88,8 @@ struct MainWindowView: View {
             .buttonStyle(FLGhostButtonStyle(compact: true))
             .help("Open recordings folder")
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, 80) // Clear macOS traffic-light window controls cleanly
+        .padding(.trailing, 16)
         .padding(.top, 10)
         .padding(.bottom, 6)
     }
@@ -374,11 +389,16 @@ struct MainWindowView: View {
                         FLMeterBar(level: recorder.micLevel)
                     }
                     if recorder.micAlert {
-                        Text("Mic unavailable")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(FLTheme.rec)
-                            .padding(.leading, 22)
-                            .help(recorder.micWarning ?? "Microphone unavailable")
+                        Button {
+                            selectedTab = .audio
+                        } label: {
+                            Text("Mic unavailable — fix in Audio")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(FLTheme.rec)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.leading, 22)
+                        .help(recorder.micWarning ?? "Microphone unavailable")
                     } else {
                         Text(recorder.micStatus)
                             .font(.system(size: 10.5))

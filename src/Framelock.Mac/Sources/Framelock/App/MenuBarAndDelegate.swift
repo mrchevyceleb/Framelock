@@ -178,16 +178,18 @@ final class FramelockAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1320, height: 820),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         win.title = "Framelock"
+        win.titleVisibility = .hidden
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = NSColor(FLTheme.bg0)
         win.titlebarAppearsTransparent = true
         win.sharingType = store.data.hideAppFromCapture ? .none : .readOnly
         win.contentViewController = hosting
+        win.setContentSize(NSSize(width: 1320, height: 820))
         win.delegate = self
         win.center()
         self.mainWindow = win
