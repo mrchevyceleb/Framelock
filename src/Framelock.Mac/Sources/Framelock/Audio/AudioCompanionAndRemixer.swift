@@ -664,7 +664,7 @@ final class RemixPreviewPlayer: ObservableObject {
     }
 
     func play() {
-        let atEnd = stateLock.withLock { playFrame >= totalFrames }
+        let atEnd = stateLock.withLock { playFrame >= totalFrames || (streamEOF && ringRead >= ringWrite) }
         if atEnd { seek(to: 0) }
         startDecodePump()
         try? engine.start()
