@@ -7,3 +7,8 @@ publish/
 # FFmpeg binaries are fetched by tools/get-ffmpeg.ps1
 third_party/ffmpeg/*.dll
 third_party/ffmpeg/*.exe
+
+# macOS SwiftPM & app bundle build artifacts
+src/Framelock.Mac/.build/
+src/Framelock.Mac/dist/
+.DS_Store
