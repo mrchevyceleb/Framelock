@@ -1,0 +1,21 @@
+name: Slop Guard
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  slop-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check source, feature links and PR size
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: node scripts/slop-guard.mjs --base HEAD^1
