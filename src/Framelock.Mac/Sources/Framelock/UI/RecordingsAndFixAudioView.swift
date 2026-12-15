@@ -283,6 +283,7 @@ private struct RecordingRowCard: View {
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(FLTheme.stroke, lineWidth: 1))
         .contextMenu {
             Button("Copy Video") { _ = RecorderController.copyVideoToClipboard(entry.url) }
+            Button("Copy Path") { _ = RecorderController.copyPathToClipboard(entry.url) }
             Button("Open") { NSWorkspace.shared.open(entry.url) }
             Button("Fix Audio…") { onFixAudio() }.disabled(entry.info?.canFixAudio != true)
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.url]) }

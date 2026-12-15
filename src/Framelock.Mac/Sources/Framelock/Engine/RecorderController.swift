@@ -475,6 +475,13 @@ final class RecorderController: ObservableObject {
         return pb.writeObjects([url as NSURL])
     }
 
+    static func copyPathToClipboard(_ url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.setString(url.path, forType: .string)
+    }
+
     // MARK: - Pipeline Synchronization
 
     private func handleSettingsChanged(_ newData: AppSettingsData) {

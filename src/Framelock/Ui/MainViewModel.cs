@@ -106,6 +106,7 @@ public sealed class MainViewModel : ObservableObject
 
         OpenRecordingCommand = new RelayCommand(p => { if (p is RecordingItem r) OpenFile(r.Path); });
         RevealRecordingCommand = new RelayCommand(p => { if (p is RecordingItem r) RevealFile(r.Path); });
+        CopyRecordingPathCommand = new RelayCommand(p => { if (p is RecordingItem r && Toast.CopyPath(r.Path)) Toast.Show(new Notification("Path copied", r.Path)); });
         FixAudioCommand = new RelayCommand(p => { if (p is RecordingItem r) RemixWindow.ShowFor(r.Path); });
         ExportSharingCommand = new RelayCommand(p => { if (p is RecordingItem r) _ = ExportSharingAsync(r); },
             p => p is RecordingItem { Info.HasVideo: true } && !_sharing && !Rec.IsBusy);
@@ -121,6 +122,7 @@ public sealed class MainViewModel : ObservableObject
     public RecordingsModel Recordings { get; } = new();
     public ICommand OpenRecordingCommand { get; }
     public ICommand RevealRecordingCommand { get; }
+    public ICommand CopyRecordingPathCommand { get; }
     public ICommand FixAudioCommand { get; }
     public ICommand ExportSharingCommand { get; }
     public ICommand RecycleRecordingCommand { get; }
