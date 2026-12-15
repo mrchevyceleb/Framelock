@@ -121,25 +121,42 @@ public static class Toast
         var close = new Button { Style = (Style)Application.Current.FindResource("IconButton"), Width = 24, Height = 24, Padding = new Thickness(0), VerticalAlignment = VerticalAlignment.Top };
         close.Content = new TextBlock { Text = "", FontFamily = (FontFamily)Application.Current.FindResource("IconFont"), FontSize = 9 };
 
-        if (n.FilePath != null && File.Exists(n.FilePath))
+        if (n.FilePath is { } filePath && File.Exists(filePath))
         {
             var actions = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
-            var open = new Button { Style = (Style)Application.Current.FindResource("GhostButton"), Content = "Open", Padding = new Thickness(10, 3, 10, 3), FontSize = 12, Margin = new Thickness(0, 6, 6, 0) };
-            open.Click += (_, _) => MainViewModel.OpenFile(n.FilePath);
-            var reveal = new Button { Style = (Style)Application.Current.FindResource("GhostButton"), Content = "Show in folder", Padding = new Thickness(10, 3, 10, 3), FontSize = 12, Margin = new Thickness(0, 6, 6, 0) };
-            reveal.Click += (_, _) => MainViewModel.RevealFile(n.FilePath);
-            actions.Children.Add(open);
-            actions.Children.Add(reveal);
-            if (MediaFile.VideoExtensions.Contains(Path.GetExtension(n.FilePath).ToLowerInvariant()) && !n.FilePath.EndsWith(".recording.mkv", StringComparison.OrdinalIgnoreCase))
+            Button AddAction(string text, string? tip, Action<Button> click)
             {
-                var copy = new Button { Style = (Style)Application.Current.FindResource("GhostButton"), Content = "Copy video", Padding = new Thickness(10, 3, 10, 3), FontSize = 12, Margin = new Thickness(0, 6, 6, 0), ToolTip = "Copy this video file to paste into another app" };
-                copy.Click += (_, _) => CopyVideo(n.FilePath, copy);
-                actions.Children.Add(copy);
-                // Game too loud? Rebalance game and mic right after stopping.
-                var fix = new Button { Style = (Style)Application.Current.FindResource("GhostButton"), Content = "Fix audio", Padding = new Thickness(10, 3, 10, 3), FontSize = 12, Margin = new Thickness(0, 6, 6, 0), ToolTip = "Change the game and mic volume" };
-                fix.Click += (_, _) => RemixWindow.ShowFor(n.FilePath);
-                actions.Children.Add(fix);
+                var b = new Button { Style = (Style)Application.Current.FindResource("GhostButton"), Content = text, Padding = new Thickness(10, 3, 10, 3), FontSize = 12, Margin = new Thickness(0, 6, 6, 0), ToolTip = tip };
+                b.Click += (_, _) => click(b);
+                actions.Children.Add(b);
+                return b;
             }
+            AddAction("Open", null, _ => MainViewModel.OpenFile(filePath));
+            AddAction("Show in folder", null, _ => MainViewModel.RevealFile(filePath));
+            bool finished = !filePath.EndsWith(".recording.mkv", StringComparison.OrdinalIgnoreCase);
+            bool video = finished && MediaFile.VideoExtensions.Contains(Path.GetExtension(filePath).ToLowerInvariant());
+            // Each copy replaces the clipboard, so only the latest copy button reads as copied.
+            const string videoTip = "Copy this video file to paste into another app", pathTip = "Copy the full file path to your clipboard";
+            Button? copyVideo = null, copyPath = null;
+            if (video)
+                copyVideo = AddAction("Copy video", videoTip, b =>
+                {
+                    if (!CopyVideo(filePath, b) || copyPath == null) return;
+                    copyPath.Content = "Copy path";
+                    copyPath.ToolTip = pathTip;
+                });
+            if (finished)
+                copyPath = AddAction("Copy path", pathTip, b =>
+                {
+                    if (!CopyPath(filePath)) return;
+                    b.Content = "Path copied";
+                    b.ToolTip = "File path copied to clipboard.";
+                    if (copyVideo == null) return;
+                    copyVideo.Content = "Copy video";
+                    copyVideo.ToolTip = videoTip;
+                });
+            // Game too loud? Rebalance game and mic right after stopping.
+            if (video) AddAction("Fix audio", "Change the game and mic volume", _ => RemixWindow.ShowFor(filePath));
             body.Children.Add(actions);
         }
 
@@ -177,14 +194,14 @@ public static class Toast
         return card;
     }
 
-    private static void CopyVideo(string path, Button button)
+    private static bool CopyVideo(string path, Button button)
     {
         try
         {
             if (!File.Exists(path))
             {
                 Show(new Notification("Couldn't copy video", "The video has been moved or deleted.", IsError: true));
-                return;
+                return false;
             }
             var data = new DataObject();
             data.SetFileDropList(new StringCollection { Path.GetFullPath(path) });
@@ -194,11 +211,35 @@ public static class Toast
             Clipboard.SetDataObject(data, true);
             button.Content = "Copied";
             button.ToolTip = "Video copied. Paste it into an app that accepts files.";
+            return true;
         }
         catch (Exception ex)
         {
             Log.Warn("Copy video failed: " + ex.Message);
             Show(new Notification("Couldn't copy video", "The clipboard couldn't be updated. Try Copy video again.", IsError: true));
+            return false;
+        }
+    }
+
+    /// <summary>Copies the file's full path as text. Shows an error toast and returns false when it can't.</summary>
+    public static bool CopyPath(string path)
+    {
+        if (!File.Exists(path))
+        {
+            Show(new Notification("Couldn't copy path", "The file has been moved or deleted.", IsError: true));
+            return false;
+        }
+        try
+        {
+            // copy: true keeps the path pasteable after Framelock exits.
+            Clipboard.SetDataObject(Path.GetFullPath(path), true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Copy path failed: " + ex.Message);
+            Show(new Notification("Couldn't copy path", "The clipboard couldn't be updated. Try Copy path again.", IsError: true));
+            return false;
         }
     }
 

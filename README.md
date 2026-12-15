@@ -33,6 +33,7 @@ Installed and packaged portable copies check for updates at startup and every si
 - Global hotkeys, a tray icon and a floating HUD. Framelock keeps its own windows out of your recordings.
 - Silent recording controls: start, stop, pause, resume, markers, replay saves and screenshots produce no sound effects.
 - **Copy video** in the recording-finished notification copies the video file to your clipboard. Paste it into a folder or an app that accepts file attachments.
+- **Copy path** in the same notification copies the file's full path as text, for screenshots too. Right-click a recording in the Recordings tab to copy its path later.
 
 ## System requirements
 

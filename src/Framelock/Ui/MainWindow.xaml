@@ -1050,6 +1050,7 @@
                                                         <MenuItem Header="Fix audio…" Command="{Binding FixAudioCommand}" CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                         <MenuItem Header="Export for sharing" Command="{Binding ExportSharingCommand}" CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                         <MenuItem Header="Show in folder" Command="{Binding RevealRecordingCommand}" CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                        <MenuItem Header="Copy path" Command="{Binding CopyRecordingPathCommand}" CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                         <Separator />
                                                         <MenuItem Header="Move to Recycle Bin" Command="{Binding RecycleRecordingCommand}" CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                     </ContextMenu>

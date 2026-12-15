@@ -289,7 +289,9 @@ private struct CountdownRingView: View {
     }
 }
 
-/// Capture-excluded bottom-right notification toasts with one-click Copy Video, Fix Audio, Open, and Show in Finder.
+private let toastWidth: CGFloat = 390
+
+/// Capture-excluded bottom-right notification toasts with one-click Open, Show in Finder, Fix Audio, Copy Video, and Copy Path.
 @MainActor
 final class ToastPanelController {
     private var panel: NSPanel?
@@ -310,7 +312,7 @@ final class ToastPanelController {
         )
         let hosting = NSHostingController(rootView: view)
         let p = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 390, height: 110),
+            contentRect: NSRect(x: 0, y: 0, width: toastWidth, height: 110),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -326,10 +328,10 @@ final class ToastPanelController {
         p.hidesOnDeactivate = false
 
         let fit = hosting.view.fittingSize
-        p.setContentSize(NSSize(width: 390, height: fit.height))
+        p.setContentSize(NSSize(width: toastWidth, height: fit.height))
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let vf = screen.visibleFrame
-            p.setFrameOrigin(NSPoint(x: vf.maxX - 390 - 16, y: vf.minY + 16))
+            p.setFrameOrigin(NSPoint(x: vf.maxX - toastWidth - 16, y: vf.minY + 16))
         }
         p.orderFront(nil)
         panel = p
@@ -355,6 +357,7 @@ private struct ToastCardView: View {
     let onDismiss: () -> Void
     let onFixAudio: (URL) -> Void
     @State private var copied = false
+    @State private var copiedPath = false
 
     private var accentColor: Color {
         if note.isError { return FLTheme.rec }
@@ -384,33 +387,42 @@ private struct ToastCardView: View {
                         .lineLimit(3)
                 }
                 if let url = note.fileURL, FileManager.default.fileExists(atPath: url.path) {
-                    HStack(spacing: 6) {
-                        Button("Open") {
-                            NSWorkspace.shared.open(url)
-                            onDismiss()
-                        }
-                        .buttonStyle(FLGhostButtonStyle(compact: true))
-
-                        Button("Show") {
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                            onDismiss()
-                        }
-                        .buttonStyle(FLGhostButtonStyle(compact: true))
-
-                        if isVideoFile {
-                            Button(copied ? "Copied ✓" : "Copy video") {
-                                if RecorderController.copyVideoToClipboard(url) {
-                                    copied = true
+                    // File actions, then clipboard actions. Fixed rows, so a "copied" label never reflows the panel.
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button("Open") {
+                                NSWorkspace.shared.open(url)
+                                onDismiss()
+                            }
+                            Button("Show") {
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                                onDismiss()
+                            }
+                            if isVideoFile {
+                                Button("Fix audio") {
+                                    onFixAudio(url)
                                 }
                             }
-                            .buttonStyle(FLGhostButtonStyle(compact: true))
-
-                            Button("Fix audio") {
-                                onFixAudio(url)
+                        }
+                        HStack(spacing: 6) {
+                            if isVideoFile {
+                                Button(copied ? "Copied ✓" : "Copy video") {
+                                    if RecorderController.copyVideoToClipboard(url) {
+                                        copied = true
+                                        copiedPath = false
+                                    }
+                                }
                             }
-                            .buttonStyle(FLGhostButtonStyle(compact: true))
+                            Button(copiedPath ? "Path copied ✓" : "Copy path") {
+                                if RecorderController.copyPathToClipboard(url) {
+                                    copiedPath = true
+                                    copied = false
+                                }
+                            }
+                            .help("Copy the full file path to your clipboard")
                         }
                     }
+                    .buttonStyle(FLGhostButtonStyle(compact: true))
                     .padding(.top, 4)
                 }
             }
@@ -431,5 +443,6 @@ private struct ToastCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(FLTheme.stroke, lineWidth: 1))
         .padding(6)
+        .frame(width: toastWidth) // Wrap text at the panel width so fittingSize reports the real height.
     }
 }
