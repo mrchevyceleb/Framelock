@@ -922,7 +922,7 @@
                                             <Setter Property="VerticalAlignment" Value="Center" />
                                         </Style>
                                     </Grid.Resources>
-                                    <TextBlock Grid.Row="0" Text="Start / stop recording" />
+                                    <TextBlock Grid.Row="0" Text="Capture bar / stop recording" />
                                     <ui:HotkeyBox Grid.Row="0" Grid.Column="1" Hotkey="{Binding S.HotkeyRecord}" />
                                     <TextBlock Grid.Row="1" Text="Pause / resume" />
                                     <ui:HotkeyBox Grid.Row="1" Grid.Column="1" Hotkey="{Binding S.HotkeyPause}" />

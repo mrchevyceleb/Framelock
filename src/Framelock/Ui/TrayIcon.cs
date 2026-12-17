@@ -28,7 +28,7 @@ public sealed class TrayIcon : IDisposable
         menu.ForeColor = Drawing.Color.FromArgb(0xE6, 0xE8, 0xEE);
         menu.Items.Add("Show Framelock", null, (_, _) => _win.BringToFront());
         menu.Items.Add(new Forms.ToolStripSeparator());
-        _record = new Forms.ToolStripMenuItem("Start recording", null, (_, _) => _ = _rec.ToggleRecordingAsync());
+        _record = new Forms.ToolStripMenuItem("Capture bar…", null, (_, _) => _win.HandleRecordHotkey());
         _pause = new Forms.ToolStripMenuItem("Pause", null, (_, _) => _rec.TogglePause());
         _replay = new Forms.ToolStripMenuItem("Save replay", null, (_, _) => _ = _rec.SaveReplayAsync());
         _replayToggle = new Forms.ToolStripMenuItem("Replay buffer", null, (_, _) => _s.ReplayEnabled = !_s.ReplayEnabled);
@@ -57,7 +57,8 @@ public sealed class TrayIcon : IDisposable
     {
         bool recording = _rec.IsRecording;
         _icon.Icon = _rec.IsPaused ? _paused : recording ? _recording : _idle;
-        _record.Text = recording || _rec.State == RecorderState.Starting ? $"Stop recording\t{_s.HotkeyRecord}" : $"Start recording\t{_s.HotkeyRecord}";
+        _record.Text = recording || _rec.State == RecorderState.Starting ? $"Stop recording\t{_s.HotkeyRecord}"
+            : CaptureBarSession.IsOpen ? $"Close capture bar\t{_s.HotkeyRecord}" : $"Capture bar…\t{_s.HotkeyRecord}";
         _pause.Text = (_rec.IsPaused ? "Resume" : "Pause") + $"\t{_s.HotkeyPause}";
         _pause.Enabled = recording;
         _replay.Text = $"Save replay\t{_s.HotkeyReplay}";
