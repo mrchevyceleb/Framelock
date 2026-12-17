@@ -25,6 +25,7 @@ public static class SelfTest
         {
             FFmpegSetup.Init();
             Say($"FFmpeg {FFmpegSetup.Version}");
+            if (SilentAudioMonitor.RunSelfChecks(Say) != 0) throw new Exception("SilentAudioMonitor checks failed");
             await EncoderCatalog.ProbeAsync();
             Say("Encoders: " + string.Join(", ", EncoderCatalog.Available.Select(e => e.Id)));
 

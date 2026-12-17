@@ -26,7 +26,7 @@ public partial class MainWindow : Window
     private WriteableBitmap? _previewBmp;
     private long _lastFrameTicks;
     private HotkeyManager? _hotkeys;
-    private bool _hotkeysSuspended, _hotkeyWarned, _trayHintShown, _reallyClosing, _pickingRegion;
+    private bool _hotkeysSuspended, _hotkeyWarned, _trayHintShown, _reallyClosing, _pickingRegion, _capturePickBusy;
     private TrayIcon? _tray;
     private HudWindow? _hud;
     private BorderWindow? _border;
@@ -106,7 +106,7 @@ public partial class MainWindow : Window
         if (!_trayHintShown && _tray != null)
         {
             _trayHintShown = true;
-            Toast.Show(new Notification("Framelock is in the tray", $"Hotkeys still work. {_s.HotkeyRecord} starts recording."));
+            Toast.Show(new Notification("Framelock is in the tray", $"Hotkeys still work. {_s.HotkeyRecord} opens the capture bar."));
         }
     }
 
@@ -137,12 +137,14 @@ public partial class MainWindow : Window
             HideToTray();
             return;
         }
+        _reallyClosing = true;
         base.OnClosing(e);
     }
 
     protected override void OnClosed(EventArgs e)
     {
         base.OnClosed(e);
+        CaptureBarSession.CancelActive();
         _previewTimer.Stop();
         _hud?.Close();
         _border?.Close();
@@ -182,7 +184,7 @@ public partial class MainWindow : Window
             var hk = Hotkey.Parse(text);
             if (!hk.IsEmpty && !_hotkeys.Register(hk, action)) failed.Add($"{label} ({hk})");
         }
-        Reg(_s.HotkeyRecord, () => _ = _rec.ToggleRecordingAsync(), "Record");
+        Reg(_s.HotkeyRecord, HandleRecordHotkey, "Capture bar / stop recording");
         Reg(_s.HotkeyPause, _rec.TogglePause, "Pause");
         Reg(_s.HotkeyReplay, () => _ = _rec.SaveReplayAsync(), "Save replay");
         Reg(_s.HotkeyScreenshot, () => _ = _rec.TakeScreenshotAsync(), "Screenshot");
@@ -229,6 +231,7 @@ public partial class MainWindow : Window
         {
             case nameof(RecorderController.State):
                 UpdateStatusDot();
+                if (_rec.State != RecorderState.Starting) CountdownWindow.CancelActive();
                 bool rec = _rec.IsRecording;
                 if (rec && !_wasRecording && _s.MinimizeWhileRecording && IsVisible) HideToTray();
                 _wasRecording = rec;
@@ -263,7 +266,7 @@ public partial class MainWindow : Window
         bool rec = _rec.IsRecording || _rec.State == RecorderState.Starting;
         if (rec && _s.ShowHud)
         {
-            if (_hud == null) { _hud = new HudWindow(_rec, this); _hud.Closed += (_, _) => _hud = null; }
+            if (_hud == null) { _hud = new HudWindow(_rec, this, ShowAudioSettings); _hud.Closed += (_, _) => _hud = null; }
             if (!_hud.IsVisible) _hud.Show();
         }
         else _hud?.Hide();
@@ -591,6 +594,7 @@ public partial class MainWindow : Window
 
     private async void SelectRegion_Click(object sender, RoutedEventArgs e)
     {
+        if (_pickingRegion || _capturePickBusy) return;
         _pickingRegion = true;
         var restore = WindowState;
         Hide();
@@ -628,6 +632,95 @@ public partial class MainWindow : Window
 
     /// <summary>Called by the tray / hotkey path: pick a region, then show the main window.</summary>
     public void PickRegion() => SelectRegion_Click(this, new RoutedEventArgs());
+
+    private void ShowAudioSettings()
+    {
+        BringToFront();
+        SettingsTabs.SelectedIndex = 2; // Audio
+    }
+
+    // ================================================================== capture bar (record hotkey)
+
+    /// <summary>Record hotkey and tray: open the capture bar when idle, close it when open, stop while recording.</summary>
+    public void HandleRecordHotkey()
+    {
+        if (CaptureBarSession.IsOpen) { CaptureBarSession.CancelActive(); return; }
+        if (_rec.IsRecording || _rec.State == RecorderState.Starting) { _ = _rec.StopRecordingAsync(); return; }
+        if (_rec.State == RecorderState.Idle) _ = OpenCaptureBarAsync();
+    }
+
+    private async Task OpenCaptureBarAsync()
+    {
+        // Busy from the first press until recording starts: a double tap must not open a second bar.
+        if (_pickingRegion || _capturePickBusy) return;
+        _capturePickBusy = true;
+        try { await PickAndRecordAsync(); }
+        finally { _capturePickBusy = false; }
+    }
+
+    private async Task PickAndRecordAsync()
+    {
+        bool wasVisible = IsVisible && WindowState != WindowState.Minimized;
+        var prevState = WindowState;
+        // Hold the capture pipeline open while the bar's meters read from it.
+        _rec.SetCaptureBarOpen(true);
+        // Open and focus the live see-through overlay before hiding MainWindow so Windows never drops foreground focus.
+        var pickTask = CaptureBarSession.PickAsync(_rec);
+        if (wasVisible)
+        {
+            Hide();
+            CaptureBarSession.FocusActive();
+        }
+        var result = await pickTask;
+        if (result == null)
+        {
+            // Show first: the visible window takes over the capture hold, so nothing is torn down and rebuilt.
+            if (wasVisible && !_reallyClosing) { Show(); WindowState = prevState; Activate(); }
+            _rec.SetCaptureBarOpen(false);
+            return;
+        }
+
+        switch (result.SourceKind)
+        {
+            case SourceKind.Region:
+                _s.RegionDisplayId = result.DisplayId;
+                _s.RegionX = result.RegionRect.Left;
+                _s.RegionY = result.RegionRect.Top;
+                _s.RegionWidth = result.RegionRect.Width;
+                _s.RegionHeight = result.RegionRect.Height;
+                _s.SourceKind = SourceKind.Region;
+                if (result.ExactSize)
+                {
+                    // An exact-pixel box records 1:1: the video is exactly that size, nothing scaled.
+                    _s.UseSourceResolution = false;
+                    _s.OutputWidth = result.RegionRect.Width;
+                    _s.OutputHeight = result.RegionRect.Height;
+                }
+                break;
+            case SourceKind.Window when result.Window is { } w:
+                _s.WindowTitle = w.Title;
+                _s.WindowExe = w.ExeName;
+                _s.WindowClass = w.ClassName;
+                _s.WindowHandle = w.Handle.ToInt64();
+                _s.SourceKind = SourceKind.Window;
+                _vm.RefreshWindows();
+                break;
+            case SourceKind.Display:
+                _s.DisplayId = result.DisplayId;
+                _s.SourceKind = SourceKind.Display;
+                break;
+        }
+        // Start before releasing the bar's hold on capture: the starting state keeps the pipeline alive from here on,
+        // and a start that fails falls back to Idle with no hold left, so the lifecycle check cleans up.
+        var start = _rec.StartRecordingAsync();
+        _rec.SetCaptureBarOpen(false);
+        if (wasVisible && !_s.CloseToTray && !_reallyClosing && (_rec.State == RecorderState.Starting || _rec.IsRecording))
+        {
+            WindowState = WindowState.Minimized;
+            Show();
+        }
+        await start;
+    }
 
     // ================================================================== general tab
 

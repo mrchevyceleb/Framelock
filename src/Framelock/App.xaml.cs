@@ -64,6 +64,34 @@ public partial class App : Application
             return;
         }
 
+        if (e.Args.Contains("--audiocheck"))
+        {
+            // Dev aid: replays the silent-recording warning scenarios. Report: logs/audiocheck.txt. Runs beside a live instance.
+            var lines = new List<string>();
+            int rc = SilentAudioMonitor.RunSelfChecks(line => { lines.Add(line); Log.Info("[audiocheck] " + line); });
+            File.WriteAllLines(Path.Combine(Paths.Logs, "audiocheck.txt"), lines);
+            Log.Shutdown();
+            Shutdown(rc);
+            return;
+        }
+        if (e.Args.FirstOrDefault(a => a.StartsWith("--capturebarshot=")) is { } cb)
+        {
+            // Dev aid: the capture bar in four states and the HUD audio badges as PNGs, rendered off-screen. Runs beside a live instance.
+            int rc = 0;
+            try
+            {
+                var dir = cb["--capturebarshot=".Length..];
+                Ui.CaptureBarControl.RenderPreviews(dir);
+                Ui.HudWindow.RenderHudPreview(Path.Combine(dir, "hud-mic-muted.png"), "MIC MUTED", false);
+                Ui.HudWindow.RenderHudPreview(Path.Combine(dir, "hud-mic-silent.png"), "MIC SILENT", true);
+                Ui.HudWindow.RenderHudPreview(Path.Combine(dir, "hud-no-audio.png"), "NO AUDIO", true);
+            }
+            catch (Exception ex) { Log.Error("capturebarshot failed", ex); rc = 1; }
+            Log.Shutdown();
+            Shutdown(rc);
+            return;
+        }
+
         if (e.Args.FirstOrDefault(a => a.StartsWith("--remixcheck=")) is { } rm)
         {
             // Dev aid: headless Fix audio check on a copy of a recording. Runs beside a live instance.

@@ -65,14 +65,15 @@ public sealed class Percent : IValueConverter
 /// <summary>Linear 0..1 amplitude → 0..1 meter position on a -60..0 dB scale.</summary>
 public sealed class LevelToMeter : IValueConverter
 {
-    public object Convert(object value, Type t, object p, CultureInfo c)
+    public object Convert(object value, Type t, object p, CultureInfo c) => ToFraction(value is float f ? f : value is double d ? d : 0);
+    public object ConvertBack(object value, Type t, object p, CultureInfo c) => throw new NotSupportedException();
+
+    public static double ToFraction(double level)
     {
-        double v = value is float f ? f : value is double d ? d : 0;
-        if (v <= 0.001) return 0.0;
-        double db = 20 * Math.Log10(v);
+        if (level <= 0.001) return 0.0;
+        double db = 20 * Math.Log10(level);
         return Math.Clamp((db + 60) / 60, 0, 1);
     }
-    public object ConvertBack(object value, Type t, object p, CultureInfo c) => throw new NotSupportedException();
 }
 
 /// <summary>TimeSpan → "mm:ss" / "h:mm:ss".</summary>

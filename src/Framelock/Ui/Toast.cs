@@ -160,6 +160,17 @@ public static class Toast
             body.Children.Add(actions);
         }
 
+        Button? actionButton = null;
+        if (n.ActionLabel is { Length: > 0 } label && n.OnAction != null)
+        {
+            actionButton = new Button
+            {
+                Style = (Style)Application.Current.FindResource("GhostButton"), Content = label, Padding = new Thickness(10, 3, 10, 3),
+                FontSize = 12, Margin = new Thickness(0, 8, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, Cursor = Cursors.Hand,
+            };
+            body.Children.Add(actionButton);
+        }
+
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition());
@@ -184,6 +195,8 @@ public static class Toast
             Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 18, ShadowDepth = 3, Opacity = 0.45, Color = Colors.Black },
         };
         close.Click += (_, e) => { e.Handled = true; Dismiss(card); };
+        if (actionButton != null)
+            actionButton.Click += (_, e) => { e.Handled = true; n.OnAction?.Invoke(); Dismiss(card); };
         card.MouseLeftButtonUp += (_, e) =>
         {
             if (e.OriginalSource is DependencyObject d && FindButton(d) != null) return;

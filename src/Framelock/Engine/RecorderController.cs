@@ -12,7 +12,15 @@ namespace Framelock.Engine;
 
 public enum RecorderState { Idle, Starting, Recording, Paused, Finalizing }
 
-public sealed record Notification(string Title, string Message, string? FilePath = null, bool IsError = false, bool RequiresAcknowledgement = false);
+/// <param name="ActionLabel">Optional button on the notification; <paramref name="OnAction"/> runs when it's clicked.</param>
+public sealed record Notification(
+    string Title,
+    string Message,
+    string? FilePath = null,
+    bool IsError = false,
+    bool RequiresAcknowledgement = false,
+    string? ActionLabel = null,
+    Action? OnAction = null);
 
 /// <summary>
 /// Owns the capture pipeline and the recording state machine (record / pause / stop / split / replay / screenshots / markers).
@@ -32,6 +40,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
     private long _recStartUs, _pauseStartUs, _pausedUs, _nextSplitUs;
     private ReplayBuffer? _replay;
     private bool _windowVisible = true;
+    private bool _captureBarOpen;
     private bool _rebuildPending;
     private readonly List<Task> _finalizing = new();
     private CaptureTarget? _lastTarget;
@@ -57,6 +66,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
         {
             if (Set(ref _state, value))
             {
+                if (!IsRecording) ClearAudioAlert();
                 OnPropertyChanged(nameof(IsRecording)); OnPropertyChanged(nameof(IsPaused)); OnPropertyChanged(nameof(IsBusy));
                 OnPropertyChanged(nameof(IsIdle)); OnPropertyChanged(nameof(CanEditPipelineSettings));
             }
@@ -84,8 +94,16 @@ public sealed class RecorderController : ObservableObject, IDisposable
     public string OutputInfo { get => _outputInfo; private set => Set(ref _outputInfo, value); }
     private int _markerCount;
     public int MarkerCount { get => _markerCount; private set => Set(ref _markerCount, value); }
-    private bool _micAlert;
-    public bool MicAlert { get => _micAlert; private set => Set(ref _micAlert, value); }
+
+    // Silent-recording watch: the HUD badge, its tooltip and whether clicking it unmutes the mic.
+    private readonly SilentAudioMonitor _audioMonitor = new();
+    private long _lastAudioTick;
+    private string _audioAlertText = "", _audioAlertTooltip = "";
+    private bool _audioAlertSevere = true, _audioAlertCanUnmute;
+    public string AudioAlertText { get => _audioAlertText; private set => Set(ref _audioAlertText, value); }
+    public string AudioAlertTooltip { get => _audioAlertTooltip; private set => Set(ref _audioAlertTooltip, value); }
+    public bool AudioAlertSevere { get => _audioAlertSevere; private set => Set(ref _audioAlertSevere, value); }
+    public bool AudioAlertCanUnmute { get => _audioAlertCanUnmute; private set => Set(ref _audioAlertCanUnmute, value); }
 
     public RecorderController(SettingsStore store, Dispatcher ui)
     {
@@ -102,16 +120,27 @@ public sealed class RecorderController : ObservableObject, IDisposable
     public void SetWindowVisible(bool visible)
     {
         _windowVisible = visible;
-        if (_pipeline != null) _pipeline.PreviewEnabled = visible || Settings.PreviewWhileRecording && IsRecording;
         UpdateLifecycle();
     }
 
-    private bool NeedPipeline => _windowVisible || IsRecording || State != RecorderState.Idle || Settings.ReplayEnabled;
+    /// <summary>The capture bar needs live mic and system levels, even while Framelock sits hidden in the tray.</summary>
+    public void SetCaptureBarOpen(bool open)
+    {
+        _captureBarOpen = open;
+        UpdateLifecycle();
+    }
+
+    private bool NeedPipeline => _windowVisible || _captureBarOpen || IsRecording || State != RecorderState.Idle || Settings.ReplayEnabled;
+
+    /// <summary>Preview frames are read back only for a visible window: the capture bar shows the live desktop instead.</summary>
+    private bool PreviewWanted => _windowVisible || Settings.PreviewWhileRecording && IsRecording;
 
     public void UpdateLifecycle()
     {
+        if (_shutDown) return;
         if (NeedPipeline) EnsurePipeline();
         else if (_pipeline != null && State == RecorderState.Idle) DisposePipeline();
+        if (_pipeline != null) _pipeline.PreviewEnabled = PreviewWanted;
         if (DesiredWebcamConfig() != _webcamConfig) _ = SyncWebcamAsync();
     }
 
@@ -191,7 +220,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
             try
             {
                 _pipeline = new CapturePipeline(cfg, Settings);
-                _pipeline.PreviewEnabled = _windowVisible;
+                _pipeline.PreviewEnabled = PreviewWanted;
                 _pipeline.SourceLost += msg => _ui.BeginInvoke(() => OnSourceLost(msg));
                 _pipeline.EncoderFailed += msg => _ui.BeginInvoke(() => OnEncoderFailed(msg));
                 _pipeline.Fatal += ex => _ui.BeginInvoke(() => OnFatal(ex));
@@ -435,11 +464,11 @@ public sealed class RecorderController : ObservableObject, IDisposable
 
     private async Task StartEncoderAsync(CapturePipeline p)
     {
-        if (p.EncoderRunning) return;
+        if (p.EncoderRunning || p != _pipeline) return;
         _encoderSettings = CurrentEncoderSettings();
         var info = _encoderInfo ?? EncoderCatalog.Resolve(Settings.VideoEncoder, p.Config.Width, p.Config.Height);
         try { await p.EnsureEncoderAsync(info, _encoderSettings); }
-        catch (Exception ex) when (info.IsHardware)
+        catch (Exception ex) when (info.IsHardware && p == _pipeline)
         {
             // Hardware encoder refused (driver session limit, unsupported size...): fall back to the next best.
             Log.Warn($"{info.Id} failed ({ex.Message}); falling back");
@@ -449,7 +478,8 @@ public sealed class RecorderController : ObservableObject, IDisposable
             _encoderInfo = fallback;
             await p.EnsureEncoderAsync(fallback, _encoderSettings);
         }
-        OutputInfo = $"{p.Config.Width}×{p.Config.Height} · {p.Config.Fps} fps · {p.EncoderLabel}";
+        catch (Exception) when (p != _pipeline) { return; }
+        if (p == _pipeline) OutputInfo = $"{p.Config.Width}×{p.Config.Height} · {p.Config.Fps} fps · {p.EncoderLabel}";
     }
 
     private async Task StopEncoderIfUnused()
@@ -462,14 +492,21 @@ public sealed class RecorderController : ObservableObject, IDisposable
 
     // ================================================================== recording
 
+    private CancellationTokenSource? _startCts;
+    private Task? _startDone;
+
     public async Task StartRecordingAsync()
     {
         if (State != RecorderState.Idle) return;
         State = RecorderState.Starting;
+        var cts = new CancellationTokenSource();
+        _startCts = cts;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _startDone = done.Task;
         try
         {
             await SyncWebcamAsync(retry: true);
-            if (State != RecorderState.Starting) return;
+            if (cts.IsCancellationRequested || State != RecorderState.Starting) return;
             if (DesiredWebcamConfig() != null && (_webcam?.IsReady != true || _webcam.IsStalled))
             {
                 if (Settings.SourceKind == SourceKind.Webcam) throw new InvalidOperationException(WebcamStatus);
@@ -479,7 +516,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
             if (!EnsurePipeline() || _pipeline == null) throw new InvalidOperationException(StatusText);
             var p = _pipeline;
             if (Settings.MicEnabled) { if (p == prev) ApplyAudio(); if (!await p.Audio.EnsureMicReadyAsync()) throw new InvalidOperationException(p.Audio.MicError ?? "No active microphone found. Connect a mic or turn off Microphone in Audio."); }
-            if (State != RecorderState.Starting || _pipeline != p) return;
+            if (cts.IsCancellationRequested || State != RecorderState.Starting || _pipeline != p) return;
             CheckDiskSpace();
             // Validate the destination before showing a countdown or warming the encoder.
             _finalPath = BuildPath(Settings.FileNameTemplate, ContainerExt(Settings.Container));
@@ -488,11 +525,12 @@ public sealed class RecorderController : ObservableObject, IDisposable
             {
                 CountdownRequested?.Invoke(Settings.CountdownSeconds);
                 var encTask = StartEncoderAsync(p); // warm up the encoder during the countdown
-                await Task.Delay(Settings.CountdownSeconds * 1000);
+                try { await Task.Delay(Settings.CountdownSeconds * 1000, cts.Token); }
+                catch (OperationCanceledException) { }
                 await encTask;
             }
             else await StartEncoderAsync(p);
-            if (State != RecorderState.Starting || _pipeline != p) return; // cancelled
+            if (cts.IsCancellationRequested || State != RecorderState.Starting || _pipeline != p) return; // cancelled
             if (Settings.SourceKind == SourceKind.Webcam && (_webcam?.IsReady != true || _webcam.IsStalled))
                 throw new InvalidOperationException(WebcamStatus);
             if (Settings.MicEnabled && !p.Audio.IsMicCapturing)
@@ -509,18 +547,36 @@ public sealed class RecorderController : ObservableObject, IDisposable
             _nextSplitUs = Settings.SplitEveryMinutes > 0 ? t + Settings.SplitEveryMinutes * 60_000_000L : long.MaxValue;
             p.OverlayClockOriginUs = t;
             MarkerCount = 0;
+            _audioMonitor.Reset();
+            p.Audio.TakeWindowPeaks(); // sound from before the start doesn't count
+            _lastAudioTick = Stopwatch.GetTimestamp();
             State = RecorderState.Recording;
             StatusText = "Recording";
             ApplyRecordingPriority(true);
             Log.Info($"Recording started → {_sink.Path}");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cts.IsCancellationRequested && State == RecorderState.Starting)
         {
             Log.Error("Could not start recording", ex);
             State = RecorderState.Idle;
             StatusText = "Recording failed: " + ex.Message;
             Notify?.Invoke(new Notification("Recording did not start", "No video is being saved.\n\n" + ex.Message, IsError: true, RequiresAcknowledgement: true));
-            _ = StopEncoderIfUnused();
+        }
+        catch (Exception ex)
+        {
+            Log.Info("Start cancelled: " + ex.Message);
+        }
+        finally
+        {
+            if (_startCts == cts) _startCts = null;
+            cts.Dispose();
+            if (State == RecorderState.Starting) State = RecorderState.Idle;
+            if (State == RecorderState.Idle)
+            {
+                await StopEncoderIfUnused();
+                UpdateLifecycle();
+            }
+            done.TrySetResult();
         }
     }
 
@@ -645,7 +701,12 @@ public sealed class RecorderController : ObservableObject, IDisposable
 
     private async Task StopRecordingCoreAsync(bool abort)
     {
-        if (State == RecorderState.Starting) { State = RecorderState.Idle; _ = StopEncoderIfUnused(); return; }
+        if (State == RecorderState.Starting)
+        {
+            _startCts?.Cancel();
+            if (_startDone is { } s) await s;
+            return;
+        }
         if (!IsRecording || _sink == null || _pipeline == null) return;
         var p = _pipeline;
         var sink = _sink;
@@ -783,10 +844,70 @@ public sealed class RecorderController : ObservableObject, IDisposable
 
     // ================================================================== misc
 
-    public void ToggleMicMute()
+    // Mute and volume apply live in the mixer; device and on/off switches restart the source right away
+    // instead of waiting for the queued settings reaction. SettingsStore autosaves every change.
+
+    public void ToggleMicMute() => SetMicMuted(!Settings.MicMuted);
+
+    public void SetMicMuted(bool muted, bool announce = true)
     {
-        Settings.MicMuted = !Settings.MicMuted;
-        Notify?.Invoke(new Notification(Settings.MicMuted ? "Microphone muted" : "Microphone live", ""));
+        if (Settings.MicMuted == muted) return;
+        Settings.MicMuted = muted;
+        if (announce) Notify?.Invoke(new Notification(muted ? "Microphone muted" : "Microphone live", ""));
+    }
+
+    public void SetMicEnabled(bool enabled)
+    {
+        Settings.MicEnabled = enabled;
+        if (enabled) Settings.MicMuted = false;
+        ApplyAudio();
+    }
+
+    /// <param name="id">Capture device id, or null for the system default.</param>
+    public void SelectMicDevice(string? id, string? name)
+    {
+        Settings.MicDeviceName = id == null ? null : name;
+        Settings.MicDeviceId = id;
+        Settings.MicEnabled = true;
+        Settings.MicMuted = false;
+        ApplyAudio();
+    }
+
+    public void SetDesktopEnabled(bool enabled)
+    {
+        Settings.DesktopAudioEnabled = enabled;
+        if (enabled) Settings.DesktopMuted = false;
+        ApplyAudio();
+    }
+
+    private void UpdateAudioAlert(CapturePipeline p)
+    {
+        long now = Stopwatch.GetTimestamp();
+        double dt = Math.Clamp(Stopwatch.GetElapsedTime(_lastAudioTick, now).TotalSeconds, 0, 1.0);
+        _lastAudioTick = now;
+        var s = Settings;
+        var a = p.Audio;
+        var state = _audioMonitor.Update(new AudioMonitorInput(dt, IsPaused,
+            s.DesktopAudioEnabled, s.DesktopMuted, a.IsDesktopCapturing,
+            s.MicEnabled, s.MicMuted, s.MicPushToTalk, s.MicEnabled && a.MicUnavailable, s.MicVoiceProcessing,
+            a.IsMicCapturing ? a.MicStatus : s.MicDeviceName ?? "your microphone", s.HotkeyMicMute, s.PushToTalkKey,
+            a.TakeWindowPeaks()));
+        AudioAlertText = state.BadgeText;
+        AudioAlertTooltip = state.BadgeTooltip;
+        AudioAlertSevere = state.IsSevere;
+        AudioAlertCanUnmute = state.CanUnmuteMic;
+        if (state.Warning is { } w)
+            Notify?.Invoke(new Notification(w.Title, w.Message, IsError: true,
+                ActionLabel: w.OfferUnmuteMic ? "Unmute mic" : null,
+                OnAction: w.OfferUnmuteMic ? () => SetMicMuted(false) : null));
+    }
+
+    private void ClearAudioAlert()
+    {
+        _audioMonitor.Reset();
+        AudioAlertText = AudioAlertTooltip = "";
+        AudioAlertSevere = true;
+        AudioAlertCanUnmute = false;
     }
 
     private void OnTick()
@@ -797,13 +918,13 @@ public sealed class RecorderController : ObservableObject, IDisposable
         }
         var p = _pipeline;
         Stats = p?.Stats;
-        MicAlert = Settings.MicEnabled && p?.Audio.MicUnavailable == true;
         if (p != null && IsRecording)
         {
             long now = State == RecorderState.Paused ? _pauseStartUs : p.NowUs;
             Elapsed = TimeSpan.FromMicroseconds(Math.Max(0, now - _recStartUs - _pausedUs));
             if (_sink != null) FileSize = FormatBytes(_sink.BytesWritten);
             if (State == RecorderState.Recording && p.NowUs >= _nextSplitUs) SplitNow();
+            UpdateAudioAlert(p);
         }
         if (_replay != null)
             ReplayInfo = $"{_replay.BufferedSeconds:F0}s buffered · {FormatBytes(_replay.MemoryBytes)} RAM";
@@ -828,7 +949,6 @@ public sealed class RecorderController : ObservableObject, IDisposable
     private void OnMicFailed(string message)
     {
         if (!Settings.MicEnabled || _pipeline?.Audio.MicUnavailable != true) return;
-        MicAlert = true;
         if (IsRecording) Notify?.Invoke(new Notification("Microphone lost", message + " Your voice is not being recorded.", IsError: true));
     }
 
@@ -970,7 +1090,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
         try
         {
             var tasks = new List<Task>(_finalizing);
-            if (IsRecording) tasks.Add(StopRecordingAsync());
+            if (IsRecording || State == RecorderState.Starting) tasks.Add(StopRecordingAsync());
             else if (_stopping is { IsCompleted: false } s) tasks.Add(s);
             if (tasks.Count == 0) return;
             var all = Task.WhenAll(tasks);

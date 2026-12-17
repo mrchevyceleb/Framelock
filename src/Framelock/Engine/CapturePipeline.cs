@@ -49,7 +49,9 @@ public sealed class CapturePipeline : IDisposable
     public volatile bool WebcamOnly;
     private readonly Thread _thread;
     private readonly ConcurrentQueue<Action> _commands = new();
-    private volatile bool _stop;
+    private readonly object _encLock = new();
+    private Task? _encOpen;
+    private volatile bool _stop, _loopDone;
 
     private WgcSource? _source;
     private CaptureTarget? _target;
@@ -149,32 +151,50 @@ public sealed class CapturePipeline : IDisposable
         return t;
     }
 
-    private Task RunOnVideoThread(Action a)
+    private Task RunOnVideoThread(Action a, Action? onStopped = null)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _commands.Enqueue(() =>
+        int done = 0;
+        void Finish(Action work)
         {
-            try { a(); tcs.TrySetResult(); }
+            if (Interlocked.Exchange(ref done, 1) != 0) return;
+            try { work(); tcs.TrySetResult(); }
             catch (Exception ex) { tcs.TrySetException(ex); }
-        });
+        }
+        if (_stop) { Finish(() => onStopped?.Invoke()); return tcs.Task; }
+        _commands.Enqueue(() => Finish(_stop ? () => onStopped?.Invoke() : a));
+        if (_loopDone) Finish(() => onStopped?.Invoke());
         return tcs.Task;
     }
 
     /// <summary>Starts the video encoder (off the video thread, so capture doesn't hitch) if it isn't running.</summary>
-    public async Task EnsureEncoderAsync(EncoderInfo info, VideoEncoderSettings settings)
+    public Task EnsureEncoderAsync(EncoderInfo info, VideoEncoderSettings settings)
     {
-        if (_encoder != null) return;
-        var enc = await Task.Run(() => new VideoEncoder(info, D3D, Config.Width, Config.Height, Config.Fps, settings, _comp.Nv12Supported, Hub.Publish));
-        StreamInfo si;
-        unsafe { si = new StreamInfo(0, "Video", enc.Context, new FFmpeg.AutoGen.AVRational { num = Config.Fps, den = 1 }); }
-        await RunOnVideoThread(() =>
+        Task openTask;
+        lock (_encLock)
         {
-            if (_encoder != null) { enc.Dispose(); si.Dispose(); return; }
-            _videoStream?.Dispose();
-            _videoStream = si;
-            _encoder = enc;
-            _forceKey = 1;
-        });
+            if (_stop || _encoder != null) return Task.CompletedTask;
+            var prev = _encOpen;
+            openTask = Task.Run(async () =>
+            {
+                if (prev != null) { try { await prev.ConfigureAwait(false); } catch { } }
+                if (_stop || _encoder != null) return;
+                var enc = new VideoEncoder(info, D3D, Config.Width, Config.Height, Config.Fps, settings, _comp.Nv12Supported, Hub.Publish);
+                if (_stop) { enc.Dispose(); return; }
+                StreamInfo si;
+                unsafe { si = new StreamInfo(0, "Video", enc.Context, new FFmpeg.AutoGen.AVRational { num = Config.Fps, den = 1 }); }
+                await RunOnVideoThread(() =>
+                {
+                    if (_stop || _encoder != null) { enc.Dispose(); si.Dispose(); return; }
+                    _videoStream?.Dispose();
+                    _videoStream = si;
+                    _encoder = enc;
+                    _forceKey = 1;
+                }, onStopped: () => { enc.Dispose(); si.Dispose(); }).ConfigureAwait(false);
+            });
+            _encOpen = openTask;
+        }
+        return openTask;
     }
 
     /// <summary>Flushes and closes the video encoder (nothing is recording or buffering anymore).</summary>
@@ -279,6 +299,7 @@ public sealed class CapturePipeline : IDisposable
         }
         finally
         {
+            _loopDone = true;
             if (mmcss != IntPtr.Zero) Native.AvRevertMmThreadCharacteristics(mmcss);
             Native.timeEndPeriod(1);
             while (_commands.TryDequeue(out var cmd)) { try { cmd(); } catch { } }
@@ -433,9 +454,22 @@ public sealed class CapturePipeline : IDisposable
 
     public void Dispose()
     {
-        if (_stop) return;
-        _stop = true;
+        Task? pendingEnc;
+        lock (_encLock)
+        {
+            if (_stop) return;
+            _stop = true;
+            pendingEnc = _encOpen;
+        }
         _thread.Join(3000);
+        // Wait for any in-flight VideoEncoder build so it never touches D3D after D3D.Dispose().
+        bool encIdle = true;
+        if (pendingEnc != null)
+        {
+            try { encIdle = pendingEnc.Wait(5000); }
+            catch { encIdle = true; }
+            if (!encIdle) Log.Warn("Encoder startup didn't finish in time; leaving D3D device allocated");
+        }
         try { Audio.Stop(); } catch (Exception ex) { Log.Warn("Audio stop: " + ex.Message); }
         if (_encoder != null)
         {
@@ -449,7 +483,7 @@ public sealed class CapturePipeline : IDisposable
         _source?.Dispose();
         _webcamTexture.Dispose();
         _comp.Dispose();
-        D3D.Dispose();
+        if (encIdle) D3D.Dispose();
         Log.Info("Pipeline stopped");
     }
 
