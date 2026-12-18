@@ -446,7 +446,6 @@ struct MainWindowView: View {
     }
 
     private func launchRegionPicker() {
-        let out: (Int, Int)? = store.data.useSourceResolution ? nil : (store.data.outputWidth, store.data.outputHeight)
         let lastRect = CGRect(
             x: store.data.regionX,
             y: store.data.regionY,
@@ -454,7 +453,6 @@ struct MainWindowView: View {
             height: store.data.regionHeight
         )
         RegionPickerSession.pick(
-            outputSize: out,
             lastDisplayID: store.data.regionDisplayID,
             lastPhysicalRect: lastRect
         ) { result in

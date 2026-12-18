@@ -14,6 +14,22 @@ public enum HdrMode { Auto, Off }
 public enum OverlayKind { Image, Text, Webcam }
 public enum OverlayAnchor { Custom, TopLeft, TopCenter, TopRight, MiddleLeft, Center, MiddleRight, BottomLeft, BottomCenter, BottomRight }
 public enum OverlayShowMode { Always, Interval }
+
+/// <summary>How an overlay enters and leaves: on the Visible toggle, on an Interval and on Preview.</summary>
+public enum OverlayAnimation
+{
+    None,
+    Fade,
+    RiseUp,
+    DropDown,
+    SlideIn,
+    SlideFromLeft,
+    SlideFromRight,
+    SlideFromBottom,
+    SlideFromTop,
+    PushIn,
+}
+
 public enum RecorderPriority { Normal, AboveNormal, High }
 
 public sealed class AppSettings : ObservableObject
@@ -256,8 +272,30 @@ public sealed class OverlayItem : ObservableObject
     public int IntervalSeconds { get => _intervalSeconds; set => Set(ref _intervalSeconds, value); }
     private int _durationSeconds = 10;
     public int DurationSeconds { get => _durationSeconds; set => Set(ref _durationSeconds, value); }
-    private bool _fade = true;
+    private bool _fade;
+    /// <summary>Legacy Interval fade, read from older settings files and migrated to <see cref="OverlayAnimation.Fade"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Fade { get => _fade; set => Set(ref _fade, value); }
+
+    private OverlayAnimation _animation;
+    public OverlayAnimation Animation
+    {
+        get => _animation;
+        set
+        {
+            if (!Set(ref _animation, value)) return;
+            OnPropertyChanged(nameof(HasAnimation));
+            OnPropertyChanged(nameof(SupportsMotionBlur));
+        }
+    }
+    private double _animationDuration = 0.45;
+    /// <summary>Seconds for one entrance or exit.</summary>
+    public double AnimationDuration { get => _animationDuration; set => Set(ref _animationDuration, value); }
+    private double _motionBlur = 0.75;
+    /// <summary>Shutter amount for moving styles: 0 = crisp, 1 = a 36 ms shutter.</summary>
+    public double MotionBlur { get => _motionBlur; set => Set(ref _motionBlur, value); }
+    [JsonIgnore] public bool HasAnimation => Animation != OverlayAnimation.None;
+    [JsonIgnore] public bool SupportsMotionBlur => Animation is not (OverlayAnimation.None or OverlayAnimation.Fade);
 
     // ---------- runtime (not persisted) ----------
     private OverlayBitmap? _bitmap;
@@ -272,6 +310,14 @@ public sealed class OverlayItem : ObservableObject
     }
     private string? _loadError;
     [JsonIgnore] public string? LoadError { get => _loadError; set => Set(ref _loadError, value); }
+    /// <summary>Bumped by Preview so the video thread replays the entrance once.</summary>
+    [JsonIgnore] public int PreviewToken { get; private set; }
+
+    public void TriggerPreview()
+    {
+        PreviewToken++;
+        OnPropertyChanged(nameof(PreviewToken));
+    }
 }
 
 /// <summary>Premultiplied BGRA pixels ready for GPU upload. Immutable once created.</summary>

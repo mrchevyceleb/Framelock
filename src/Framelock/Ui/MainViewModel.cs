@@ -48,6 +48,7 @@ public sealed class MainViewModel : ObservableObject
     public Array ScaleFilters => Enum.GetValues<ScaleFilter>();
     public Array Priorities => Enum.GetValues<RecorderPriority>();
     public Array Anchors => Enum.GetValues<OverlayAnchor>();
+    public OverlayAnimationChoice[] OverlayAnimations => OverlayAnimationChoice.All;
     public int[] SplitChoices { get; } = { 0, 5, 10, 15, 30, 60 };
     public int[] KeyframeChoices { get; } = { 1, 2, 3, 4, 5 };
     public string[] FontFamilies { get; } = System.Windows.Media.Fonts.SystemFontFamilies.Select(f => f.Source).OrderBy(s => s).ToArray();
@@ -100,6 +101,7 @@ public sealed class MainViewModel : ObservableObject
         MoveOverlayUpCommand = new RelayCommand(() => MoveOverlay(-1), () => SelectedOverlay != null);
         MoveOverlayDownCommand = new RelayCommand(() => MoveOverlay(1), () => SelectedOverlay != null);
         BrowseOverlayImageCommand = new RelayCommand(BrowseOverlayImage, () => SelectedOverlay?.Kind == OverlayKind.Image);
+        PreviewOverlayAnimationCommand = new RelayCommand(PreviewOverlayAnimation);
         ApplyQuickPresetCommand = new RelayCommand(p => { if (p is QuickPreset q) ApplyQuickPreset(q); });
         SetAnchorCommand = new RelayCommand(p => { if (SelectedOverlay != null && p is string a) SelectedOverlay.Anchor = Enum.Parse<OverlayAnchor>(a); });
         UseSuggestedBitrateCommand = new RelayCommand(() => S.BitrateMbps = SuggestedBitrate);
@@ -182,6 +184,7 @@ public sealed class MainViewModel : ObservableObject
     public ICommand MoveOverlayUpCommand { get; }
     public ICommand MoveOverlayDownCommand { get; }
     public ICommand BrowseOverlayImageCommand { get; }
+    public ICommand PreviewOverlayAnimationCommand { get; }
     public ICommand ApplyQuickPresetCommand { get; }
     public ICommand SetAnchorCommand { get; }
     public ICommand UseSuggestedBitrateCommand { get; }
@@ -497,14 +500,28 @@ public sealed class MainViewModel : ObservableObject
     private void OnOverlayChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (sender is not OverlayItem o) return;
-        if (e.PropertyName is nameof(OverlayItem.LoadError) or nameof(OverlayItem.AspectRatio) or nameof(OverlayItem.WebcamAspectRatio)) return;
+        if (e.PropertyName is nameof(OverlayItem.LoadError) or nameof(OverlayItem.AspectRatio) or nameof(OverlayItem.WebcamAspectRatio)
+            or nameof(OverlayItem.HasAnimation) or nameof(OverlayItem.SupportsMotionBlur)) return;
         if (e.PropertyName != null && TextRenderProps.Contains(e.PropertyName))
         {
             // Re-render on the next idle tick so fast typing doesn't render every keystroke twice.
             Application.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, () => { OverlayRenderer.Refresh(o); Rec.PushOverlays(); });
             return;
         }
+        // Picking a style plays it once on the preview. Mid-recording it waits for the next toggle instead.
+        if (e.PropertyName == nameof(OverlayItem.Animation) && o.HasAnimation && o.Visible && !Rec.IsRecording)
+        {
+            o.TriggerPreview(); // the PreviewToken change pushes the overlays
+            return;
+        }
         Rec.PushOverlays();
+    }
+
+    private void PreviewOverlayAnimation()
+    {
+        if (SelectedOverlay is not { HasAnimation: true } o) return;
+        o.Visible = true;
+        o.TriggerPreview();
     }
 
     private void AddImageOverlay()
@@ -522,6 +539,7 @@ public sealed class MainViewModel : ObservableObject
             ImagePath = CopyToLibrary(dlg.FileName),
             Anchor = OverlayAnchor.TopRight,
             Width = 0.12,
+            Animation = OverlayAnimation.RiseUp,
         };
         OverlayRenderer.Refresh(o);
         if (o.LoadError != null) { Toast.Show(new Notification("Couldn't load image", o.LoadError, IsError: true)); return; }

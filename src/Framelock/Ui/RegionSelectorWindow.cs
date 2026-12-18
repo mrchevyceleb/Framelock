@@ -17,110 +17,8 @@ public sealed record RegionResult(string DisplayId, Native.RECT Rect, bool Exact
 /// Drag to draw, drag inside to move, drag corners to resize, click a window to snap to it,
 /// arrows nudge (Shift = 10 px), Enter / double-click confirms, Esc cancels. All maths in physical pixels.
 /// </summary>
-public sealed class RegionSelectorWindow : Window
+public sealed partial class RegionSelectorWindow : Window
 {
-    private sealed record AspectChoice(string Label, double? Ratio, int ExactW = 0, int ExactH = 0);
-
-    private sealed class Session
-    {
-        public readonly TaskCompletionSource<RegionResult?> Tcs = new();
-        public readonly List<RegionSelectorWindow> Windows = new();
-        public List<WindowInfo> TopWindows = new();
-        public List<AspectChoice> Aspects = new();
-        public int AspectIndex;
-        public AspectChoice Aspect => Aspects[AspectIndex];
-
-        public void Finish(RegionResult? r)
-        {
-            if (Tcs.Task.IsCompleted) return;
-            Tcs.TrySetResult(r);
-            foreach (var w in Windows.ToArray()) if (!w._closed) w.Close();
-        }
-    }
-
-    /// <summary>Exact capture sizes YouTube takes as-is (the box is locked to these pixels).</summary>
-    private static readonly (string Label, int W, int H)[] ExactSizes =
-    {
-        ("4K", 3840, 2160), ("1440p", 2560, 1440), ("1080p", 1920, 1080), ("720p", 1280, 720), ("Shorts", 1080, 1920),
-    };
-
-    /// <param name="output">The video size, or null when it follows the source.</param>
-    public static Task<RegionResult?> PickAsync((int W, int H)? output, string? lastDisplayId, Native.RECT lastRect)
-    {
-        var displays = DisplayInfo.GetAll();
-        var s = BuildSession(output, displays);
-        foreach (var d in displays)
-        {
-            Native.RECT? initial = d.DeviceName == lastDisplayId && lastRect.Left >= 0 && lastRect.Top >= 0
-                                   && lastRect.Width > 16 && lastRect.Height > 16 && lastRect.Right <= d.Width && lastRect.Bottom <= d.Height ? lastRect : null;
-            var w = new RegionSelectorWindow(s, d, initial);
-            s.Windows.Add(w);
-            w.Show();
-        }
-        // Keyboard focus goes to the monitor under the cursor.
-        Native.GetCursorPos(out var cp);
-        var active = s.Windows.FirstOrDefault(w => w.Contains(cp)) ?? s.Windows.FirstOrDefault();
-        // An exact size with nothing to restore starts as a centred box, ready to drag into place.
-        if (s.Aspect.ExactW > 0 && s.Windows.All(w => w._sel == null))
-        {
-            var host = active != null && active.Fits(s.Aspect) ? active : s.Windows.FirstOrDefault(w => w.Fits(s.Aspect));
-            if (host != null) { host._sel = host.ExactAt(host._display.Width / 2.0, host._display.Height / 2.0, s.Aspect); host.Redraw(); active = host; }
-        }
-        active?.Activate();
-        return s.Tcs.Task;
-    }
-
-    private static Session BuildSession((int W, int H)? output, IReadOnlyList<DisplayInfo> displays)
-    {
-        var s = new Session { TopWindows = WindowInfo.GetCapturable(false) };
-        double? outputAspect = output is { } o ? (double)o.W / o.H : null;
-        if (outputAspect is double oa && !IsCommon(oa)) s.Aspects.Add(new AspectChoice($"Output {oa:0.##}:1", oa));
-        s.Aspects.AddRange(new[]
-        {
-            new AspectChoice("Free", null), new AspectChoice("16:9", 16 / 9.0), new AspectChoice("9:16", 9 / 16.0), new AspectChoice("4:3", 4 / 3.0),
-            new AspectChoice("1:1", 1), new AspectChoice("21:9", 21 / 9.0),
-        });
-        foreach (var (label, w, h) in ExactSizes) s.Aspects.Add(new AspectChoice($"{label} · {w}×{h}", (double)w / h, w, h));
-        if (output is { } c && c.W >= 16 && c.H >= 16 && c.W % 2 == 0 && c.H % 2 == 0 && !s.Aspects.Any(a => a.ExactW == c.W && a.ExactH == c.H))
-            s.Aspects.Add(new AspectChoice($"Video · {c.W}×{c.H}", (double)c.W / c.H, c.W, c.H));
-
-        // Default: the video's exact size when a monitor can hold it (1:1, no scaling); otherwise lock to its shape so there are no bars.
-        int exact = output is { } e ? s.Aspects.FindIndex(a => a.ExactW == e.W && a.ExactH == e.H && displays.Any(d => a.ExactW <= d.Width && a.ExactH <= d.Height)) : -1;
-        if (exact >= 0) s.AspectIndex = exact;
-        else if (outputAspect is double r0) s.AspectIndex = Math.Max(0, s.Aspects.FindIndex(a => a.Ratio is double r && Math.Abs(r - r0) < 0.01 && a.ExactW == 0));
-        else s.AspectIndex = s.Aspects.FindIndex(a => a.Ratio == null);
-        return s;
-    }
-
-    /// <summary>Dev aid for <c>--uishot</c>: renders the picker's toolbar to a PNG without showing the full-screen picker.</summary>
-    internal static void RenderToolbar(string file, (int W, int H)? output)
-    {
-        var displays = DisplayInfo.GetAll();
-        var w = new RegionSelectorWindow(BuildSession(output, displays), displays[0], null);
-        var tb = w._toolbar;
-        w._canvas.Children.Remove(tb);
-        w.Close();
-        // Laid out in a small window far off-screen (layout doesn't run on a never-shown tree).
-        var host = new Window
-        {
-            WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, ResizeMode = ResizeMode.NoResize,
-            Left = -20000, Top = -20000, SizeToContent = SizeToContent.WidthAndHeight, Background = Brushes.Black, Content = tb,
-        };
-        host.Show();
-        host.UpdateLayout();
-        var bmp = new RenderTargetBitmap((int)Math.Ceiling(tb.ActualWidth), (int)Math.Ceiling(tb.ActualHeight), 96, 96, PixelFormats.Pbgra32);
-        bmp.Render(tb);
-        host.Close();
-        var enc = new PngBitmapEncoder();
-        enc.Frames.Add(BitmapFrame.Create(bmp));
-        using var fs = System.IO.File.Create(file);
-        enc.Save(fs);
-    }
-
-    private static bool IsCommon(double r) => new[] { 16 / 9.0, 9 / 16.0, 4 / 3.0, 1, 21 / 9.0 }.Any(c => Math.Abs(c - r) < 0.01);
-
-    // ------------------------------------------------------------------ instance
-
     private enum Mode { None, Drawing, Moving, Resizing }
 
     private readonly Session _session;
@@ -149,11 +47,6 @@ public sealed class RegionSelectorWindow : Window
         _session = session;
         _display = display;
         _sel = initial;
-        // An exact size stays exact: a restored selection of another size becomes that size, same centre. On a monitor
-        // too small for it the old selection is dropped, so the box starts on a monitor that can hold it.
-        var a0 = session.Aspect;
-        if (initial is { } r0 && a0.ExactW > 0 && (r0.Width != a0.ExactW || r0.Height != a0.ExactH))
-            _sel = Fits(a0) ? ExactAt(r0.Left + r0.Width / 2.0, r0.Top + r0.Height / 2.0, a0) : null;
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
         ShowInTaskbar = false;

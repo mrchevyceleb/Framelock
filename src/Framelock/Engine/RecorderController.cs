@@ -381,7 +381,8 @@ public sealed class RecorderController : ObservableObject, IDisposable
             foreach (var o in Settings.Overlays.Where(o => o.Kind == OverlayKind.Webcam))
                 o.WebcamAspectRatio = (double)camera.Height / camera.Width;
         var p = _pipeline;
-        if (p != null) p.Overlays = Settings.Overlays.Where(o => o.Visible && (o.Bitmap != null || o.Kind == OverlayKind.Webcam)).Select(OverlayState.From).ToArray();
+        // Hidden overlays stay in the snapshot so the pipeline can play their exit animation.
+        if (p != null) p.Overlays = Settings.Overlays.Where(o => o.Bitmap != null || o.Kind == OverlayKind.Webcam).Select(OverlayState.From).ToArray();
         if (DesiredWebcamConfig() != _webcamConfig) _ = SyncWebcamAsync();
     }
 

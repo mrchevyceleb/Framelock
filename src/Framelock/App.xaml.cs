@@ -64,6 +64,15 @@ public partial class App : Application
             return;
         }
 
+        if (e.Args.FirstOrDefault(a => a.StartsWith("--animshot=")) is { } an)
+        {
+            // Dev aid: overlay animation checks plus the GPU motion blur frames as PNGs, all off-screen. Runs beside a live instance.
+            int rc = SelfTest.DumpAnimationSamples(an["--animshot=".Length..]);
+            Log.Shutdown();
+            Shutdown(rc);
+            return;
+        }
+
         if (e.Args.Contains("--audiocheck"))
         {
             // Dev aid: replays the silent-recording warning scenarios. Report: logs/audiocheck.txt. Runs beside a live instance.
