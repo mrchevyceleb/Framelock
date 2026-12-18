@@ -49,7 +49,8 @@ public sealed class SettingsStore
 
     private void OverlayChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(OverlayItem.Bitmap) or nameof(OverlayItem.LoadError) or nameof(OverlayItem.AspectRatio) or nameof(OverlayItem.WebcamAspectRatio)) return;
+        if (e.PropertyName is nameof(OverlayItem.Bitmap) or nameof(OverlayItem.LoadError) or nameof(OverlayItem.AspectRatio) or nameof(OverlayItem.WebcamAspectRatio)
+            or nameof(OverlayItem.HasAnimation) or nameof(OverlayItem.SupportsMotionBlur) or nameof(OverlayItem.PreviewToken)) return;
         ScheduleSave();
     }
 
@@ -87,7 +88,7 @@ public sealed class SettingsStore
         return Sanitize(new AppSettings());
     }
 
-    private static AppSettings Sanitize(AppSettings s)
+    internal static AppSettings Sanitize(AppSettings s)
     {
         s.Fps = Math.Clamp(s.Fps, 1, 240);
         s.WebcamFps = Math.Clamp(s.WebcamFps, 1, 240);
@@ -102,6 +103,14 @@ public sealed class SettingsStore
         s.CountdownSeconds = Math.Clamp(s.CountdownSeconds, 0, 10);
         if (string.IsNullOrWhiteSpace(s.OutputFolder)) s.OutputFolder = Paths.DefaultOutputFolder;
         s.Overlays ??= new();
+        foreach (var o in s.Overlays)
+        {
+            // Older files kept a separate fade switch for Interval overlays: it is now the Fade animation.
+            if (o.Fade && o.Animation == OverlayAnimation.None && o.ShowMode == OverlayShowMode.Interval) o.Animation = OverlayAnimation.Fade;
+            o.Fade = false;
+            o.AnimationDuration = Math.Clamp(o.AnimationDuration, 0.1, 2.0);
+            o.MotionBlur = Math.Clamp(o.MotionBlur, 0.0, 1.0);
+        }
         return s;
     }
 }

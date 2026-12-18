@@ -16,6 +16,7 @@ Texture2D Src : register(t0);
 SamplerState LinearClamp : register(s0);
 SamplerState PointClamp : register(s1);
 SamplerState TrilinearClamp : register(s2);
+SamplerState TrilinearBorder : register(s3); // transparent outside the texture
 
 struct VSOut
 {
@@ -148,6 +149,25 @@ float4 PSArea(VSOut i) : SV_Target     { return Finish(SampleArea(i.UV)); }
 
 // Premultiplied-alpha overlay with global opacity.
 float4 PSOverlay(VSOut i) : SV_Target  { return Src.Sample(TrilinearClamp, i.UV) * Misc.x; }
+
+// Directional + zoom motion blur for premultiplied-alpha overlays.
+// Misc.x = opacity, Misc.y = blurUV.x, Misc.z = blurUV.y, Misc.w = zoomBlur (radial factor around 0.5, 0.5).
+float4 PSOverlayBlur(VSOut i) : SV_Target
+{
+    float2 vel = Misc.yz + (i.UV - 0.5) * Misc.w;
+    float2 dx = ddx(i.UV) * SrcSize.xy;
+    float2 dy = ddy(i.UV) * SrcSize.xy;
+    float lod = 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0));
+    const int TAPS = 15;
+    float4 sum = 0;
+    [unroll] for (int k = 0; k < TAPS; k++)
+    {
+        float t = ((float)k / (TAPS - 1)) - 0.5;
+        float2 uv = i.UV + vel * t;
+        sum += Src.SampleLevel(TrilinearBorder, uv, lod);
+    }
+    return (sum / TAPS) * Misc.x;
+}
 
 // Solid fill (Misc = rgba) - used for letterbox/background and the webcam border.
 float4 PSSolid(VSOut i) : SV_Target { return float4(SrcSize.rgb, 1) * Misc.x; }

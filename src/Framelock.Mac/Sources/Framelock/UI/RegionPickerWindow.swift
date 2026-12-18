@@ -26,11 +26,11 @@ final class RegionPickerSession {
     private var windows: [RegionOverlayWindow] = []
     private var completion: ((RegionPickResult?) -> Void)?
     let options: [AspectOption]
-    var selectedOptionIndex: Int
+    // Default to Free so users can drag any area right away; aspect locks and exact pixel sizes stay one click away.
+    var selectedOptionIndex = 0
     let topWindows: [WindowDescriptor]
 
     static func pick(
-        outputSize: (Int, Int)?,
         lastDisplayID: CGDirectDisplayID,
         lastPhysicalRect: CGRect?,
         completion: @escaping (RegionPickResult?) -> Void
@@ -38,12 +38,12 @@ final class RegionPickerSession {
         activeSession?.finish(nil)
         let displays = DisplayDescriptor.enumerateAll()
         guard !displays.isEmpty else { completion(nil); return }
-        let session = RegionPickerSession(displays: displays, outputSize: outputSize, completion: completion)
+        let session = RegionPickerSession(completion: completion)
         activeSession = session
         session.present(displays: displays, lastDisplayID: lastDisplayID, lastPhysicalRect: lastPhysicalRect)
     }
 
-    private init(displays: [DisplayDescriptor], outputSize: (Int, Int)?, completion: @escaping (RegionPickResult?) -> Void) {
+    private init(completion: @escaping (RegionPickResult?) -> Void) {
         self.completion = completion
         self.topWindows = WindowDescriptor.visibleWindows()
 
@@ -59,25 +59,11 @@ final class RegionPickerSession {
             opts.append(AspectOption(label: ex.chipLabel, ratio: Double(ex.width) / Double(ex.height), exactW: ex.width, exactH: ex.height))
         }
         self.options = opts
-
-        // Default to the exact output size if a monitor can hold it 1:1; otherwise pick the largest fitting
-        // exact 16:9 preset (e.g. 1440p 2560×1440 on a 5120×1440 ultrawide) for instant zero-scaling capture.
-        if let (ow, oh) = outputSize,
-           let idx = opts.firstIndex(where: { $0.exactW == ow && $0.exactH == oh && displays.contains(where: { d in ow <= d.pixelWidth && oh <= d.pixelHeight }) }) {
-            self.selectedOptionIndex = idx
-        } else if let idx = opts.firstIndex(where: { opt in
-            opt.isExact && opt.exactW > opt.exactH && displays.contains(where: { d in opt.exactW <= d.pixelWidth && opt.exactH <= d.pixelHeight })
-        }) {
-            self.selectedOptionIndex = idx
-        } else {
-            self.selectedOptionIndex = 0
-        }
     }
 
     var currentOption: AspectOption { options[selectedOptionIndex] }
 
     private func present(displays: [DisplayDescriptor], lastDisplayID: CGDirectDisplayID, lastPhysicalRect: CGRect?) {
-        let opt = currentOption
         for d in displays {
             var initial: CGRect? = nil
             if d.id == lastDisplayID, let r = lastPhysicalRect,
@@ -85,27 +71,9 @@ final class RegionPickerSession {
                r.maxX <= CGFloat(d.pixelWidth), r.maxY <= CGFloat(d.pixelHeight) {
                 initial = r
             }
-            if let initR = initial, opt.isExact, (Int(initR.width) != opt.exactW || Int(initR.height) != opt.exactH) {
-                if opt.exactW <= d.pixelWidth && opt.exactH <= d.pixelHeight {
-                    initial = clampExact(cx: initR.midX, cy: initR.midY, w: opt.exactW, h: opt.exactH, display: d)
-                } else {
-                    initial = nil
-                }
-            }
             let win = RegionOverlayWindow(session: self, display: d, initialSelection: initial)
             windows.append(win)
             win.makeKeyAndOrderFront(nil)
-        }
-
-        // If exact size selected and no restored box, center a ready-to-drag exact box on a monitor that fits it.
-        if opt.isExact && windows.allSatisfy({ $0.canvasView.selectionPx == nil }) {
-            if let host = windows.first(where: { opt.exactW <= $0.display.pixelWidth && opt.exactH <= $0.display.pixelHeight }) {
-                let cx = CGFloat(host.display.pixelWidth) / 2
-                let cy = CGFloat(host.display.pixelHeight) / 2
-                host.canvasView.selectionPx = clampExact(cx: cx, cy: cy, w: opt.exactW, h: opt.exactH, display: host.display)
-                host.canvasView.needsDisplay = true
-                host.makeKeyAndOrderFront(nil)
-            }
         }
         NSApp.activate(ignoringOtherApps: true)
     }

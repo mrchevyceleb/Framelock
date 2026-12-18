@@ -12,7 +12,7 @@ namespace Framelock.Engine;
 /// Headless end-to-end check: <c>Framelock.exe --selftest seconds=6 fps=120 w=1920 h=1080 encoder=auto pause=1 replay=1</c>.
 /// Records the primary display, verifies the files with ffprobe and writes a report to logs/selftest.txt.
 /// </summary>
-public static class SelfTest
+public static partial class SelfTest
 {
     public static async Task<int> RunAsync(string[] args)
     {
@@ -26,6 +26,11 @@ public static class SelfTest
             FFmpegSetup.Init();
             Say($"FFmpeg {FFmpegSetup.Version}");
             if (SilentAudioMonitor.RunSelfChecks(Say) != 0) throw new Exception("SilentAudioMonitor checks failed");
+            Ui.RegionSelectorWindow.RunSelfChecks();
+            Say("Region picker checks passed: every picker opens on Free");
+            Graphics.OverlayAnimator.RunSelfChecks();
+            Say("Overlay animation checks passed");
+            Say(VerifyOverlayMotionBlurGpu());
             await EncoderCatalog.ProbeAsync();
             Say("Encoders: " + string.Join(", ", EncoderCatalog.Available.Select(e => e.Id)));
 

@@ -73,7 +73,8 @@ public sealed class CapturePipeline : IDisposable
     public int PreviewWidth => _comp.PreviewWidth;
     public int PreviewHeight => _comp.PreviewHeight;
 
-    public volatile OverlayState[] Overlays = Array.Empty<OverlayState>();
+    /// <summary>Null until the controller pushes the first snapshot, so the animator's first look is the real overlay list.</summary>
+    public volatile OverlayState[]? Overlays;
     /// <summary>Timeline µs that interval overlays count from (recording start).</summary>
     public long OverlayClockOriginUs;
 
@@ -89,9 +90,16 @@ public sealed class CapturePipeline : IDisposable
     public event Action<string>? SourceLost;
     public event Action<string>? EncoderFailed;
     public event Action<Exception>? Fatal;
+    /// <summary>Raised on the video thread when the last webcam overlay finishes leaving, so the camera can stop.</summary>
+    public event Action? WebcamOverlayExited;
 
     public IReadOnlyList<StreamInfo> Streams => _videoStream == null ? _audioStreams : new[] { _videoStream }.Concat(_audioStreams).ToList();
     public bool EncoderRunning => _encoder != null;
+    /// <summary>Whether frames are being composed, which is what advances overlay animations.</summary>
+    public bool IsRendering => PreviewEnabled || _encoder != null;
+    /// <summary>A webcam overlay with a live frame is on screen or still animating out.</summary>
+    public bool WebcamOverlayActive => _webcamOverlayActive;
+    private volatile bool _webcamOverlayActive;
     public string? EncoderLabel => _encoder?.Info.Label;
     public long CurrentFrame => Interlocked.Read(ref _frameIndex);
     public long FrameTimeUs(long frame) => frame * 1_000_000L / Config.Fps;
@@ -403,26 +411,31 @@ public sealed class CapturePipeline : IDisposable
     }
 
     private readonly List<OverlayDraw> _draws = new();
+    private readonly OverlayAnimator _overlayAnimator = new();
 
     private List<OverlayDraw> BuildOverlayDraws(long n)
     {
         _draws.Clear();
-        var list = Overlays;
-        if (list.Length == 0) return _draws;
-        double seconds = (FrameTimeUs(n) - OverlayClockOriginUs) / 1e6;
+        if (Overlays is not { } list) return _draws;
+        long frameUs = FrameTimeUs(n);
+        // Every overlay steps, drawable or not. Webcam overlays wait for the first camera frame before they animate.
+        _overlayAnimator.Advance(list, frameUs / 1e6, (frameUs - OverlayClockOriginUs) / 1e6, _webcamTexture.Srv != null);
+        bool webcamActive = _overlayAnimator.HasActiveWebcamOverlay;
+        bool wasWebcamActive = _webcamOverlayActive;
+        _webcamOverlayActive = webcamActive;
+        if (wasWebcamActive && !webcamActive) WebcamOverlayExited?.Invoke();
         foreach (var o in list)
         {
             bool camera = o.Kind == OverlayKind.Webcam;
             if (camera ? _webcamTexture.Srv == null : o.Bitmap == null) continue;
-            double a = OverlayLayout.GetOpacity(o, seconds);
-            if (a <= 0.001) continue;
-            var state = camera ? o with { AspectRatio = (double)_webcamTexture.Height / _webcamTexture.Width } : o;
-            var r = OverlayLayout.GetRect(state, Config.Width, Config.Height);
-            _draws.Add(new OverlayDraw(o.Bitmap, (float)r.X, (float)r.Y, (float)r.Width, (float)r.Height, (float)a)
+            var state = camera && _webcamTexture.Width > 0 ? o with { AspectRatio = (double)_webcamTexture.Height / _webcamTexture.Width } : o;
+            if (!_overlayAnimator.TryGetTransform(state, Config.Width, Config.Height, out var t) || t.Opacity <= 0.001 || t.W < 1 || t.H < 1) continue;
+            _draws.Add(new OverlayDraw(o.Bitmap, (float)t.X, (float)t.Y, (float)t.W, (float)t.H, (float)t.Opacity)
             {
                 Texture = camera ? _webcamTexture.Srv : null,
                 TextureWidth = _webcamTexture.Width, TextureHeight = _webcamTexture.Height,
                 Mirror = camera && _settings.WebcamMirror,
+                BlurPxX = t.BlurPxX, BlurPxY = t.BlurPxY, ZoomBlur = t.ZoomBlur,
             });
         }
         return _draws;

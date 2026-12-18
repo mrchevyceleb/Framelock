@@ -173,10 +173,9 @@ public sealed class CaptureBarSession
     {
         if (LastArea() is not { } last) return;
         SetMode(CaptureBarMode.Area);
-        // Keep an exact preset when the saved box is one; otherwise free shape, so the box can be resized.
-        int exact = Aspects.FindIndex(a => a.ExactW == last.Rect.Width && a.ExactH == last.Rect.Height);
-        Aspect = Aspects[Math.Max(0, exact)];
-        Bar.SetAspectIndex(Math.Max(0, exact));
+        // Free shape, even when the saved box matches an exact preset, so every corner stays resizable.
+        Aspect = Aspects[0];
+        Bar.SetAspectIndex(0);
         SelectArea(last.Overlay, last.Rect);
         BringBarTo(last.Overlay);
         last.Overlay.Activate();

@@ -127,11 +127,20 @@ public static class OverlayRenderer
 
 /// <summary>Immutable per-frame copy of an overlay's layout (the UI edits OverlayItem; the video thread reads this).</summary>
 public sealed record OverlayState(OverlayBitmap? Bitmap, double AspectRatio, OverlayAnchor Anchor, double X, double Y, double Width, double Margin,
-                                  double Opacity, bool Visible, OverlayShowMode ShowMode, int IntervalSeconds, int DurationSeconds, bool Fade)
+                                  double Opacity, bool Visible, OverlayShowMode ShowMode, int IntervalSeconds, int DurationSeconds)
 {
     public OverlayKind Kind { get; init; }
+    public string Id { get; init; } = "";
+    public OverlayAnimation Animation { get; init; }
+    public double AnimationDuration { get; init; }
+    public double MotionBlur { get; init; }
+    public int PreviewToken { get; init; }
+
     public static OverlayState From(OverlayItem o) =>
-        new(o.Bitmap, o.AspectRatio, o.Anchor, o.X, o.Y, o.Width, o.Margin, o.Opacity, o.Visible, o.ShowMode, o.IntervalSeconds, o.DurationSeconds, o.Fade) { Kind = o.Kind };
+        new(o.Bitmap, o.AspectRatio, o.Anchor, o.X, o.Y, o.Width, o.Margin, o.Opacity, o.Visible, o.ShowMode, o.IntervalSeconds, o.DurationSeconds)
+        {
+            Kind = o.Kind, Id = o.Id, Animation = o.Animation, AnimationDuration = o.AnimationDuration, MotionBlur = o.MotionBlur, PreviewToken = o.PreviewToken,
+        };
 }
 
 /// <summary>Pure layout math shared by the compositor and the on-preview overlay editor.</summary>
@@ -159,24 +168,5 @@ public static class OverlayLayout
             default: x = o.X * outW; y = o.Y * outH; break;
         }
         return new Rect(Math.Round(x), Math.Round(y), Math.Round(w), Math.Round(h));
-    }
-
-    /// <summary>Opacity for time-based overlays ("show my handle for 10 s every 5 minutes").</summary>
-    public static double GetOpacity(OverlayState o, double seconds)
-    {
-        if (!o.Visible) return 0;
-        if (o.ShowMode == OverlayShowMode.Always) return o.Opacity;
-        double interval = Math.Max(1, o.IntervalSeconds);
-        double dur = Math.Clamp(o.DurationSeconds, 1, interval);
-        double t = ((seconds % interval) + interval) % interval;
-        if (t >= dur) return 0;
-        double a = 1;
-        if (o.Fade)
-        {
-            const double f = 0.6;
-            if (t < f) a = t / f;
-            else if (t > dur - f) a = (dur - t) / f;
-        }
-        return o.Opacity * Math.Clamp(a, 0, 1);
     }
 }

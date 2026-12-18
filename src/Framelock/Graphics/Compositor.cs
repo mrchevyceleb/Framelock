@@ -16,6 +16,11 @@ public readonly record struct OverlayDraw(OverlayBitmap? Bitmap, float X, float 
     public int TextureWidth { get; init; }
     public int TextureHeight { get; init; }
     public bool Mirror { get; init; }
+    /// <summary>Signed motion streak in output pixels (0 at rest).</summary>
+    public float BlurPxX { get; init; }
+    public float BlurPxY { get; init; }
+    /// <summary>Radial streak as a fraction of the overlay size, positive while it grows.</summary>
+    public float ZoomBlur { get; init; }
 }
 
 /// <summary>Where the captured image lands in the output frame.</summary>
@@ -78,9 +83,9 @@ public sealed class Compositor : IDisposable
     private readonly ID3D11Device _dev;
     private readonly ID3D11DeviceContext _ctx;
     private readonly ID3D11VertexShader _vs;
-    private readonly ID3D11PixelShader _psBilinear, _psBicubic, _psLanczos, _psArea, _psOverlay, _psSolid, _psLuma, _psChroma;
+    private readonly ID3D11PixelShader _psBilinear, _psBicubic, _psLanczos, _psArea, _psOverlay, _psOverlayBlur, _psSolid, _psLuma, _psChroma;
     private readonly ID3D11Buffer _cb;
-    private readonly ID3D11SamplerState _linear, _point, _trilinear;
+    private readonly ID3D11SamplerState _linear, _point, _trilinear, _trilinearBorder;
     private readonly ID3D11BlendState _opaque, _premul;
     private readonly ID3D11RasterizerState _raster;
 
@@ -124,6 +129,7 @@ public sealed class Compositor : IDisposable
         _psLanczos = _dev.CreatePixelShader(Compile("PSLanczos", "ps_5_0").Span);
         _psArea = _dev.CreatePixelShader(Compile("PSArea", "ps_5_0").Span);
         _psOverlay = _dev.CreatePixelShader(Compile("PSOverlay", "ps_5_0").Span);
+        _psOverlayBlur = _dev.CreatePixelShader(Compile("PSOverlayBlur", "ps_5_0").Span);
         _psSolid = _dev.CreatePixelShader(Compile("PSSolid", "ps_5_0").Span);
         _psLuma = _dev.CreatePixelShader(Compile("PSLuma", "ps_5_0").Span);
         _psChroma = _dev.CreatePixelShader(Compile("PSChroma", "ps_5_0").Span);
@@ -132,6 +138,10 @@ public sealed class Compositor : IDisposable
         _linear = _dev.CreateSamplerState(new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Clamp, 0, 1, ComparisonFunction.Never, 0, 0));
         _point = _dev.CreateSamplerState(new SamplerDescription(Filter.MinMagMipPoint, TextureAddressMode.Clamp, 0, 1, ComparisonFunction.Never, 0, 0));
         _trilinear = _dev.CreateSamplerState(new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Clamp, 0, 1, ComparisonFunction.Never, 0, float.MaxValue));
+        _trilinearBorder = _dev.CreateSamplerState(new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Border, 0, 1, ComparisonFunction.Never, 0, float.MaxValue)
+        {
+            BorderColor = new Color4(0, 0, 0, 0),
+        });
 
         _opaque = _dev.CreateBlendState(BlendDescription.Opaque);
         var premul = new BlendDescription(Blend.One, Blend.InverseSourceAlpha, Blend.One, Blend.InverseSourceAlpha);
@@ -203,6 +213,7 @@ public sealed class Compositor : IDisposable
         _ctx.PSSetSampler(0, _linear);
         _ctx.PSSetSampler(1, _point);
         _ctx.PSSetSampler(2, _trilinear);
+        _ctx.PSSetSampler(3, _trilinearBorder);
     }
 
     /// <summary>Renders the output frame into the composite texture.</summary>
@@ -245,7 +256,6 @@ public sealed class Compositor : IDisposable
         if (overlays.Count > 0)
         {
             _ctx.OMSetBlendState(_premul);
-            _ctx.PSSetShader(_psOverlay);
             foreach (var o in overlays)
             {
                 if (o.Opacity <= 0.001f || o.W < 1 || o.H < 1) continue;
@@ -253,13 +263,32 @@ public sealed class Compositor : IDisposable
                 if (srv == null) continue;
                 int tw = o.Texture != null ? o.TextureWidth : o.Bitmap!.Width;
                 int th = o.Texture != null ? o.TextureHeight : o.Bitmap!.Height;
+                float x = o.X, y = o.Y, w = o.W, h = o.H, u0 = o.Mirror ? 1 : 0, u1 = 1 - u0, v0 = 0, v1 = 1;
+                var misc = new Vector4(Math.Clamp(o.Opacity, 0, 1), 1, 1, 1);
+                bool hasBlur = MathF.Abs(o.BlurPxX) > 0.35f || MathF.Abs(o.BlurPxY) > 0.35f || MathF.Abs(o.ZoomBlur) > 0.002f;
+                if (hasBlur)
+                {
+                    // The streak reaches past the resting edges: grow the quad and extend the UVs at the same rate so the
+                    // sprite stays put, and the border sampler feathers the overhang out to transparent.
+                    float maxPx = MathF.Min(MathF.Max(o.W, o.H) * 0.75f, 240f);
+                    float bx = Math.Clamp(o.BlurPxX, -maxPx, maxPx), by = Math.Clamp(o.BlurPxY, -maxPx, maxPx);
+                    float zoomBlur = Math.Clamp(o.ZoomBlur, -0.35f, 0.35f);
+                    float padX = MathF.Abs(bx) * 0.5f + MathF.Abs(zoomBlur) * o.W * 0.3f + 2f;
+                    float padY = MathF.Abs(by) * 0.5f + MathF.Abs(zoomBlur) * o.H * 0.3f + 2f;
+                    float duPerPx = (u1 - u0) / o.W, dvPerPx = (v1 - v0) / o.H;
+                    u0 -= padX * duPerPx; u1 += padX * duPerPx;
+                    v0 -= padY * dvPerPx; v1 += padY * dvPerPx;
+                    x -= padX; y -= padY; w += padX * 2; h += padY * 2;
+                    misc = new Vector4(misc.X, bx * duPerPx, by * dvPerPx, zoomBlur);
+                }
+                _ctx.PSSetShader(hasBlur ? _psOverlayBlur : _psOverlay);
                 _ctx.PSSetShaderResource(0, srv);
                 SetParams(new Params
                 {
-                    DstRect = Ndc(o.X, o.Y, o.W, o.H, Width, Height),
-                    SrcRect = o.Mirror ? new Vector4(1, 0, 0, 1) : new Vector4(0, 0, 1, 1),
+                    DstRect = Ndc(x, y, w, h, Width, Height),
+                    SrcRect = new Vector4(u0, v0, u1, v1),
                     SrcSize = new Vector4(tw, th, 1f / tw, 1f / th),
-                    Misc = new Vector4(Math.Clamp(o.Opacity, 0, 1), 1, 1, 1),
+                    Misc = misc,
                     Misc2 = new Vector4(0, 1f / Width, 1f / Height, 0),
                 });
                 _ctx.Draw(4, 0);
@@ -428,8 +457,8 @@ public sealed class Compositor : IDisposable
         _lumaRtv?.Dispose(); _chromaRtv?.Dispose(); _nv12?.Dispose();
         _compositeSrv.Dispose(); _compositeRtv.Dispose(); _composite.Dispose();
         _raster.Dispose(); _premul.Dispose(); _opaque.Dispose();
-        _trilinear.Dispose(); _point.Dispose(); _linear.Dispose(); _cb.Dispose();
-        _psChroma.Dispose(); _psLuma.Dispose(); _psSolid.Dispose(); _psOverlay.Dispose(); _psArea.Dispose();
+        _trilinearBorder.Dispose(); _trilinear.Dispose(); _point.Dispose(); _linear.Dispose(); _cb.Dispose();
+        _psChroma.Dispose(); _psLuma.Dispose(); _psSolid.Dispose(); _psOverlayBlur.Dispose(); _psOverlay.Dispose(); _psArea.Dispose();
         _psLanczos.Dispose(); _psBicubic.Dispose(); _psBilinear.Dispose(); _vs.Dispose();
     }
 }
