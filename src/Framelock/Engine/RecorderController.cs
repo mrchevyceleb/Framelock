@@ -224,6 +224,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
                 _pipeline.SourceLost += msg => _ui.BeginInvoke(() => OnSourceLost(msg));
                 _pipeline.EncoderFailed += msg => _ui.BeginInvoke(() => OnEncoderFailed(msg));
                 _pipeline.Fatal += ex => _ui.BeginInvoke(() => OnFatal(ex));
+                _pipeline.WebcamOverlayExited += () => _ui.BeginInvoke(() => { if (DesiredWebcamConfig() != _webcamConfig) _ = SyncWebcamAsync(); });
                 _pipeline.Audio.MicResolved += (id, name, dropped) => _ui.BeginInvoke(() => OnMicResolved(id, name, dropped));
                 _pipeline.Audio.MicFailed += msg => _ui.BeginInvoke(() => OnMicFailed(msg));
                 _lastTarget = null;
@@ -386,10 +387,20 @@ public sealed class RecorderController : ObservableObject, IDisposable
         if (DesiredWebcamConfig() != _webcamConfig) _ = SyncWebcamAsync();
     }
 
-    private WebcamConfig? DesiredWebcamConfig() => !_shutDown && NeedPipeline &&
-        (Settings.SourceKind == SourceKind.Webcam || Settings.Overlays.Any(o => o.Kind == OverlayKind.Webcam && o.Visible))
-        ? new WebcamConfig(Settings.WebcamDeviceId, Settings.WebcamWidth, Settings.WebcamHeight,
-            Settings.SourceKind == SourceKind.Webcam ? Settings.Fps : Settings.WebcamFps) : null;
+    private WebcamConfig? DesiredWebcamConfig()
+    {
+        if (_shutDown || !NeedPipeline) return null;
+        bool active = Settings.SourceKind == SourceKind.Webcam
+            || Settings.Overlays.Any(o => o.Kind == OverlayKind.Webcam && o.Visible);
+        if (active)
+            return new WebcamConfig(Settings.WebcamDeviceId, Settings.WebcamWidth, Settings.WebcamHeight,
+                Settings.SourceKind == SourceKind.Webcam ? Settings.Fps : Settings.WebcamFps);
+        // Keep the live camera running while an animated webcam overlay finishes its exit animation.
+        if (_webcamConfig != null && _pipeline is { WebcamOverlayActive: true, IsRendering: true }
+            && Settings.Overlays.Any(o => o.Kind == OverlayKind.Webcam && o.HasAnimation))
+            return _webcamConfig;
+        return null;
+    }
 
     public async Task SyncWebcamAsync(bool retry = false)
     {
@@ -461,6 +472,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
             await SyncReplayAsync();
         }
         catch (Exception ex) { Log.Error("Encoder restart failed", ex); }
+        UpdateLifecycle();
     }
 
     private async Task StartEncoderAsync(CapturePipeline p)
@@ -619,7 +631,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
                 State = RecorderState.Idle;
                 Elapsed = TimeSpan.Zero;
                 FileSize = "";
-                _ = StopEncoderIfUnused();
+                await StopEncoderIfUnused();
                 UpdateLifecycle();
             }
         }
@@ -975,6 +987,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
             ReplayInfo = "";
         }
         if (IsRecording) _ = StopRecordingAsync(abort: true);
+        else UpdateLifecycle(); // a webcam kept alive for an exit animation stops once nothing renders
     }
 
     private void OnFatal(Exception ex)

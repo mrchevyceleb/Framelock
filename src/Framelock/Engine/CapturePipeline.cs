@@ -90,9 +90,16 @@ public sealed class CapturePipeline : IDisposable
     public event Action<string>? SourceLost;
     public event Action<string>? EncoderFailed;
     public event Action<Exception>? Fatal;
+    /// <summary>Raised on the video thread when the last webcam overlay finishes leaving, so the camera can stop.</summary>
+    public event Action? WebcamOverlayExited;
 
     public IReadOnlyList<StreamInfo> Streams => _videoStream == null ? _audioStreams : new[] { _videoStream }.Concat(_audioStreams).ToList();
     public bool EncoderRunning => _encoder != null;
+    /// <summary>Whether frames are being composed, which is what advances overlay animations.</summary>
+    public bool IsRendering => PreviewEnabled || _encoder != null;
+    /// <summary>A webcam overlay with a live frame is on screen or still animating out.</summary>
+    public bool WebcamOverlayActive => _webcamOverlayActive;
+    private volatile bool _webcamOverlayActive;
     public string? EncoderLabel => _encoder?.Info.Label;
     public long CurrentFrame => Interlocked.Read(ref _frameIndex);
     public long FrameTimeUs(long frame) => frame * 1_000_000L / Config.Fps;
@@ -411,8 +418,12 @@ public sealed class CapturePipeline : IDisposable
         _draws.Clear();
         if (Overlays is not { } list) return _draws;
         long frameUs = FrameTimeUs(n);
-        // Every overlay steps, drawable or not, so a camera that is still starting stays in step with its toggle.
-        _overlayAnimator.Advance(list, frameUs / 1e6, (frameUs - OverlayClockOriginUs) / 1e6);
+        // Every overlay steps, drawable or not. Webcam overlays wait for the first camera frame before they animate.
+        _overlayAnimator.Advance(list, frameUs / 1e6, (frameUs - OverlayClockOriginUs) / 1e6, _webcamTexture.Srv != null);
+        bool webcamActive = _overlayAnimator.HasActiveWebcamOverlay;
+        bool wasWebcamActive = _webcamOverlayActive;
+        _webcamOverlayActive = webcamActive;
+        if (wasWebcamActive && !webcamActive) WebcamOverlayExited?.Invoke();
         foreach (var o in list)
         {
             bool camera = o.Kind == OverlayKind.Webcam;

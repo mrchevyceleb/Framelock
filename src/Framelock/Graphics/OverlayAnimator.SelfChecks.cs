@@ -13,12 +13,16 @@ public sealed partial class OverlayAnimator
         public readonly OverlayAnimator Animator = new();
         public readonly OverlayItem Item = item;
         public double Clock;
+        public bool WebcamReady = true;
+        /// <summary><see cref="HasActiveWebcamOverlay"/> after every step.</summary>
+        public readonly List<bool> Active = new();
 
         public OverlayFrameTransform? Step(double dt = FrameSec)
         {
             Clock += dt;
             var s = OverlayState.From(Item);
-            Animator.Advance(new[] { s }, Clock, Clock);
+            Animator.Advance(new[] { s }, Clock, Clock, WebcamReady);
+            Active.Add(Animator.HasActiveWebcamOverlay);
             return Animator.TryGetTransform(s, CheckW, CheckH, out var t) ? t : null;
         }
 
@@ -58,6 +62,7 @@ public sealed partial class OverlayAnimator
         CheckSlideInEdges();
         CheckIntervalAndPreview();
         CheckPruneAndMigration();
+        CheckWebcamLifecycle();
     }
 
     private static void CheckStartupAndToggle()
@@ -210,5 +215,86 @@ public sealed partial class OverlayAnimator
         Check(interval.Animation == OverlayAnimation.Fade && !interval.Fade && interval.MotionBlur == 1 && interval.AnimationDuration == 0.1,
             "a legacy Interval fade becomes the Fade animation");
         Check(always.Animation == OverlayAnimation.None && !always.Fade, "a legacy fade on an Always overlay stays off");
+    }
+
+    private static OverlayItem Camera(bool visible)
+    {
+        var item = Card(OverlayAnimation.RiseUp, visible: visible);
+        item.Kind = OverlayKind.Webcam;
+        return item;
+    }
+
+    /// <summary>
+    /// Waits <paramref name="seconds"/> for a camera with no frame yet: nothing is active and nothing moves. The overlay
+    /// holds hidden, or at rest when <paramref name="atRest"/> (the pipeline draws neither until a frame arrives).
+    /// </summary>
+    private static void CheckWaits(Rig rig, double seconds, string what, bool atRest = false)
+    {
+        rig.WebcamReady = false;
+        int from = rig.Active.Count;
+        var frames = rig.Run(seconds);
+        Check(frames.All(t => atRest ? t is { } r && r.Y == rig.Rest.Y && !HasBlur(r) : t == null) && !rig.Active.Skip(from).Any(a => a), what);
+    }
+
+    /// <summary>The first frame from the camera starts the whole entrance, streaking, and it settles at rest.</summary>
+    private static void CheckFullEntrance(Rig rig, string what)
+    {
+        rig.WebcamReady = true;
+        var enter = rig.Run(0.6);
+        Check(enter[0] is { } f && f.Y - rig.Rest.Y > 0.5 * Lift(rig.Rest, CheckH) && f.Opacity < 0.5 && f.BlurPxY < 0, what + ": starts from the beginning");
+        Check(enter[^1] is { } end && end.Y == rig.Rest.Y && end.Opacity == 1 && !HasBlur(end) && rig.Active[^1], what + ": settles at rest");
+    }
+
+    private static void CheckWebcamLifecycle()
+    {
+        var on = new Rig(Camera(visible: false));
+        CheckWaits(on, 0.1, "a hidden webcam overlay stays hidden");
+        on.Item.Visible = true;
+        CheckWaits(on, 0.8, "a webcam overlay ticked on waits for its camera");
+        CheckFullEntrance(on, "a webcam overlay enters on the camera's first frames");
+
+        var item = Camera(visible: true);
+        item.ShowMode = OverlayShowMode.Interval;
+        item.IntervalSeconds = 10;
+        item.DurationSeconds = 3;
+        var interval = new Rig(item) { WebcamReady = false };
+        interval.Run(5.0); // the slot ends with the camera still starting
+        Check(!interval.Active[^1], "an Interval webcam overlay without a camera is not active");
+        item.TriggerPreview();
+        CheckWaits(interval, 0.8, "a webcam Preview waits for its camera");
+        interval.WebcamReady = true;
+        var preview = interval.Run(2.0);
+        Check(preview[0] is { } p && p.Opacity < 0.5 && p.BlurPxY < 0, "a webcam Preview enters from the first camera frame");
+        Check(preview[At(0.8)] is { } h && h.Opacity == 1 && !HasBlur(h), "a webcam Preview holds");
+        Check(preview.Any(t => t is { BlurPxY: > 0 }) && preview[^1] == null && !interval.Active[^1], "a webcam Preview leaves cleanly");
+
+        var startup = new Rig(Camera(visible: true));
+        CheckWaits(startup, 0.5, "a webcam overlay shown at startup waits for its camera", atRest: true);
+        startup.WebcamReady = true;
+        Check(startup.Step() is { } rest && rest.Y == startup.Rest.Y && rest.Opacity == 1 && !HasBlur(rest) && startup.Active[^1],
+            "a webcam overlay shown at startup appears at rest");
+        startup.Item.Visible = false;
+        int exitFrom = startup.Active.Count;
+        var exit = startup.Run(0.6);
+        Check(exit.Any(t => t is { BlurPxY: > 0 }) && exit[^1] == null, "a webcam overlay exits with motion blur");
+        Check(exit.Select((t, i) => startup.Active[exitFrom + i] == (t != null)).All(x => x), "the camera stays active exactly until the exit ends");
+
+        var reverse = new Rig(Camera(visible: true));
+        reverse.Step();
+        reverse.Item.Visible = false;
+        reverse.Run(0.15);
+        var before = reverse.Step(0);
+        reverse.Item.Visible = true;
+        var after = reverse.Step(0);
+        Check(before is { } b && after is { } a && Math.Abs(b.Y - a.Y) < 1e-6 && reverse.Active.All(x => x),
+            "reversing a webcam exit keeps the camera active and the overlay in place");
+
+        var early = new Rig(Camera(visible: true));
+        CheckWaits(early, 0.3, "a webcam overlay waits for its camera", atRest: true);
+        early.Item.Visible = false;
+        CheckWaits(early, 0.1, "unticking a webcam overlay before its camera starts hides it");
+        early.Item.Visible = true;
+        CheckWaits(early, 0.5, "ticking it back on waits for the camera");
+        CheckFullEntrance(early, "a webcam overlay ticked back on enters once its camera starts");
     }
 }

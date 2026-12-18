@@ -101,7 +101,7 @@ public sealed class MainViewModel : ObservableObject
         MoveOverlayUpCommand = new RelayCommand(() => MoveOverlay(-1), () => SelectedOverlay != null);
         MoveOverlayDownCommand = new RelayCommand(() => MoveOverlay(1), () => SelectedOverlay != null);
         BrowseOverlayImageCommand = new RelayCommand(BrowseOverlayImage, () => SelectedOverlay?.Kind == OverlayKind.Image);
-        PreviewOverlayAnimationCommand = new RelayCommand(PreviewOverlayAnimation);
+        PreviewOverlayAnimationCommand = new RelayCommand(PreviewOverlayAnimation, () => !Rec.IsRecording && Rec.State != RecorderState.Starting);
         ApplyQuickPresetCommand = new RelayCommand(p => { if (p is QuickPreset q) ApplyQuickPreset(q); });
         SetAnchorCommand = new RelayCommand(p => { if (SelectedOverlay != null && p is string a) SelectedOverlay.Anchor = Enum.Parse<OverlayAnchor>(a); });
         UseSuggestedBitrateCommand = new RelayCommand(() => S.BitrateMbps = SuggestedBitrate);
@@ -509,7 +509,7 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
         // Picking a style plays it once on the preview. Mid-recording it waits for the next toggle instead.
-        if (e.PropertyName == nameof(OverlayItem.Animation) && o.HasAnimation && o.Visible && !Rec.IsRecording)
+        if (e.PropertyName == nameof(OverlayItem.Animation) && o.HasAnimation && o.Visible && !Rec.IsRecording && Rec.State != RecorderState.Starting)
         {
             o.TriggerPreview(); // the PreviewToken change pushes the overlays
             return;
@@ -519,7 +519,8 @@ public sealed class MainViewModel : ObservableObject
 
     private void PreviewOverlayAnimation()
     {
-        if (SelectedOverlay is not { HasAnimation: true } o) return;
+        // A preview would unhide the overlay and play its entrance into the recording.
+        if (Rec.IsRecording || Rec.State == RecorderState.Starting || SelectedOverlay is not { HasAnimation: true } o) return;
         o.Visible = true;
         o.TriggerPreview();
     }

@@ -40,19 +40,29 @@ public sealed partial class OverlayAnimator
     private double _lastFrameSec;
     private long _step;
 
+    /// <summary>True after <see cref="Advance"/> while a webcam overlay with a live frame is on screen or leaving it.</summary>
+    public bool HasActiveWebcamOverlay { get; private set; }
+
     /// <summary>Steps every overlay in the snapshot, drawable or not, and forgets overlays that left it.</summary>
     /// <param name="frameSec">Timeline time of this frame (drives the animation clock).</param>
     /// <param name="recordingSec">Seconds since the recording started (drives Interval overlays).</param>
-    public void Advance(ReadOnlySpan<OverlayState> overlays, double frameSec, double recordingSec)
+    /// <param name="webcamReady">False until the camera's first frame: webcam overlays wait so their entrance plays on real frames.</param>
+    public void Advance(ReadOnlySpan<OverlayState> overlays, double frameSec, double recordingSec, bool webcamReady = true)
     {
         double dt = _hasLastTime ? Math.Clamp(frameSec - _lastFrameSec, 0.0, 0.1) : 0.0;
         _lastFrameSec = frameSec;
         _hasLastTime = true;
         _step++;
-        foreach (var o in overlays) Step(o, frameSec, recordingSec, dt);
+        bool webcamActive = false;
+        foreach (var o in overlays)
+        {
+            Step(o, frameSec, recordingSec, dt, webcamReady);
+            if (o.Kind == OverlayKind.Webcam && _tracks[o.Id].Phase > 0.0) webcamActive = true;
+        }
         foreach (var (id, track) in _tracks)
             if (track.LastStep != _step) _tracks.Remove(id);
         _initialized = true;
+        HasActiveWebcamOverlay = webcamReady && webcamActive;
     }
 
     /// <summary>The overlay's placement after the last <see cref="Advance"/>, or false while it is fully hidden.</summary>
@@ -82,13 +92,18 @@ public sealed partial class OverlayAnimator
         return true;
     }
 
-    private void Step(OverlayState o, double frameSec, double recordingSec, double dt)
+    private void Step(OverlayState o, double frameSec, double recordingSec, double dt, bool webcamReady)
     {
         bool animated = o.Animation != OverlayAnimation.None;
         double animDur = Math.Clamp(o.AnimationDuration, 0.1, 2.0);
         bool scheduled = o.ShowMode == OverlayShowMode.Always || IntervalActive(o, recordingSec, animDur);
         bool want = o.Visible && scheduled;
 
+        if (o.Kind == OverlayKind.Webcam && !webcamReady && _initialized)
+        {
+            WaitForCamera(o, frameSec, scheduled);
+            return;
+        }
         if (!_tracks.TryGetValue(o.Id, out var t))
         {
             // Overlays already on screen at startup stay put; one added later animates in.
@@ -128,6 +143,25 @@ public sealed partial class OverlayAnimator
         t.Phase = Math.Clamp(t.Phase + (t.Entering ? dt : -dt) / animDur, 0.0, 1.0);
         bool atRest = t.Phase <= 0.0 || t.Phase >= 1.0;
         t.Velocity = atRest ? 0.0 : (t.Entering ? 1.0 : -1.0) * EaseSlope(t.Phase, t.Entering) / animDur;
+    }
+
+    /// <summary>
+    /// Holds a webcam overlay while its camera has no frame, so nothing animates unseen. A pending Preview stays unconsumed
+    /// and plays from the first real frame. An overlay with nothing left to show (hidden, or an Interval slot that ended)
+    /// snaps out, since there is no picture to animate.
+    /// </summary>
+    private void WaitForCamera(OverlayState o, double frameSec, bool scheduled)
+    {
+        if (!_tracks.TryGetValue(o.Id, out var t)) _tracks[o.Id] = t = new Track { PreviewToken = o.PreviewToken };
+        t.LastStep = _step;
+        t.Velocity = 0.0;
+        if (!o.Visible || !scheduled && o.PreviewToken == t.PreviewToken && frameSec >= t.PreviewUntil)
+        {
+            t.PreviewToken = o.PreviewToken;
+            t.PreviewUntil = double.NegativeInfinity;
+            t.Phase = 0.0;
+            t.Entering = false;
+        }
     }
 
     /// <summary>Whether an Interval overlay's slot is on. It turns off early by the exit time so the exit ends with the slot.</summary>
