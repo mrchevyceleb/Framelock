@@ -99,7 +99,17 @@ public sealed class ReplayBuffer : IPacketSink, IDisposable
             string? error = null;
             try
             {
-                var start = snapshot.FirstOrDefault(p => p.IsVideo && p.IsKey);
+                // Prefer a keyframe covered by every buffered audio track (within one 21 ms AAC frame) so an in-flight
+                // pre-attach video keyframe from encoder lookahead doesn't leave a silent gap at the start of the replay.
+                long? audioStart = null;
+                foreach (var g in snapshot.Where(p => !p.IsVideo).GroupBy(p => p.Track))
+                {
+                    long trackMin = g.Min(p => p.PtsUs);
+                    audioStart = audioStart is long cur ? Math.Max(cur, trackMin) : trackMin;
+                }
+                var start = (audioStart is long aStart
+                    ? snapshot.FirstOrDefault(p => p.IsVideo && p.IsKey && p.PtsUs >= aStart - 25_000)
+                    : null) ?? snapshot.FirstOrDefault(p => p.IsVideo && p.IsKey);
                 if (start == null) throw new InvalidOperationException("The replay buffer is still empty.");
                 long offset = start.PtsUs;
                 // Encoders hold a few frames of latency: end the audio where the video ends.
