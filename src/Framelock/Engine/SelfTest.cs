@@ -11,6 +11,10 @@ namespace Framelock.Engine;
 /// <summary>
 /// Headless end-to-end check: <c>Framelock.exe --selftest seconds=6 fps=120 w=1920 h=1080 encoder=auto pause=1 replay=1</c>.
 /// Records the primary display, verifies the files with ffprobe and writes a report to logs/selftest.txt.
+/// <para><c>rt=1</c> is for machines that cannot keep up (CI runners with no GPU and a software encoder): when the
+/// recorder's own stats show the pipeline fell behind, a frame-rate, duration or audio/video mismatch is reported as a
+/// WARN with the achieved numbers instead of a failure. Structural checks (streams, non-empty video/audio, resolution,
+/// chapters) stay fatal, and a run that kept up is still held to the strict tolerances.</para>
 /// </summary>
 public static partial class SelfTest
 {
@@ -108,43 +112,63 @@ public static partial class SelfTest
                 s.MicEnabled = false; rc.ApplyAudio();
             }
             if (Opt("replay", "0") == "1") s.ReplayEnabled = true;
+            bool requestRelaxed = Opt("rt", "0") == "1";
             var sw = Stopwatch.StartNew();
             await rc.StartRecordingAsync();
             if (!rc.IsRecording) throw new Exception("Recording did not start: " + rc.StatusText);
+            // Measure actual unpaused recording time (includes motion-window setup and SaveReplayAsync while recording).
+            var activeTime = Stopwatch.StartNew();
+            var pipe = rc.Pipeline;
+            long laggedStart = pipe?.Lagged ?? 0;
+            long droppedStart = pipe?.EncoderDropped ?? 0;
             Say($"Recording: {rc.OutputInfo} (start took {sw.ElapsedMilliseconds} ms)");
             if (s.SourceKind == SourceKind.Webcam || s.Overlays.Any(o => o.Kind == OverlayKind.Webcam)) Say(rc.WebcamStatus);
             // Put some motion on screen: a topmost window that changes colour every frame.
             var flicker = Opt("motion", "1") == "1" ? ShowMotionWindow() : null;
 
             bool pause = Opt("pause", "0") == "1";
-            double expected = seconds;
             if (pause)
             {
                 await Task.Delay(seconds * 500);
                 rc.TogglePause();
+                activeTime.Stop();
                 await Task.Delay(1500);
                 rc.TogglePause();
+                activeTime.Start();
                 await Task.Delay(seconds * 500);
             }
             else await Task.Delay(seconds * 1000);
             rc.AddMarker();
             await Task.Delay(300);
-            expected += 0.3;
             var st = rc.Stats;
             Say($"Stats: backend={st?.BackendName ?? "-"}, out {st?.OutputFps:F1} fps, capture {st?.CaptureFps:F1} fps, lagged {st?.Lagged}, enc dropped {st?.EncoderDropped}, {st?.VideoMbps:F1} Mbps, work {st?.WorkMsAvg:F2}/{st?.WorkMsMax:F1} ms, source {st?.SourceWidth}x{st?.SourceHeight} hdr={st?.Hdr}, {st?.EncoderLabel}");
             Say($"Audio: desktop={rc.Pipeline?.Audio.DesktopStatus} mic={rc.Pipeline?.Audio.MicStatus} (id={s.MicDeviceId ?? "default"}, name={s.MicDeviceName ?? "-"})");
             if (s.ReplayEnabled) await rc.SaveReplayAsync();
+            activeTime.Stop();
+            double expected = activeTime.Elapsed.TotalSeconds;
             await rc.StopRecordingAsync();
+            // Sample live pipeline counters after replay and stop complete so late CPU spikes cannot slip past a 1 s stats window.
+            long lagged = (pipe?.Lagged ?? 0) - laggedStart;
+            long encDropped = (pipe?.EncoderDropped ?? 0) - droppedStart;
+            bool relaxed = requestRelaxed && (lagged > 0 || encDropped > 0);
+            Say(requestRelaxed
+                ? relaxed
+                    ? $"Tolerances: RELAXED (rt=1): {lagged} lagged slots, {encDropped} encoder dropped during recording. Frame rate, duration and A/V sync are WARN; structural checks stay fatal."
+                    : "Tolerances: STRICT (rt=1 requested, pipeline kept up: 0 lagged slots, 0 encoder dropped). Every assertion held to 2% / 0.6 s / 0.1 s."
+                : "Tolerances: STRICT (no rt=1): frame rate within 2%, duration within 0.6 s, audio/video within 0.1 s.");
             flicker?.Close();
             try { load?.Kill(); } catch { }
             rc.Shutdown();
 
-            if (saved.Count == 0) throw new Exception("No file was saved");
+            bool sawMain = false, sawReplay = false;
             foreach (var file in saved.Distinct())
             {
                 bool isReplay = Path.GetFileName(file).StartsWith("Replay", StringComparison.OrdinalIgnoreCase);
-                if (!ProbeFile(file, s, isReplay ? 0 : expected, Say)) ok = 1;
+                if (isReplay) sawReplay = true; else sawMain = true;
+                if (!ProbeFile(file, s, isReplay ? 0 : expected, Say, relaxed, requireChapters: !isReplay && s.SaveMarkers)) ok = 1;
             }
+            if (!sawMain) { Say("FAIL: no main recording was saved"); ok = 1; }
+            if (s.ReplayEnabled && !sawReplay) { Say("FAIL: replay was requested but not saved"); ok = 1; }
         }
         catch (Exception ex)
         {
@@ -316,7 +340,7 @@ public static partial class SelfTest
         return w;
     }
 
-    private static bool ProbeFile(string file, AppSettings s, double expectedSeconds, Action<string> say)
+    private static bool ProbeFile(string file, AppSettings s, double expectedSeconds, Action<string> say, bool relaxed = false, bool requireChapters = false)
     {
         var ffprobe = Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffprobe.exe");
         if (!File.Exists(ffprobe))
@@ -336,35 +360,48 @@ public static partial class SelfTest
         if (!string.IsNullOrWhiteSpace(err)) say("ffprobe stderr: " + err.Trim());
         using var doc = JsonDocument.Parse(json);
         bool pass = true;
+        void TimingIssue(string msg) { say($"{(relaxed ? "WARN" : "FAIL")}: {msg}"); if (!relaxed) pass = false; }
         double Dbl(JsonElement e, string k) => e.TryGetProperty(k, out var v) && double.TryParse(v.GetString(), System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : double.NaN;
         string Str(JsonElement e, string k) => e.TryGetProperty(k, out var v) ? v.ToString() : "";
-        int audio = 0;
+        double fmtDur = Dbl(doc.RootElement.GetProperty("format"), "duration");
+        int video = 0, audio = 0;
         double vDur = 0;
         foreach (var st in doc.RootElement.GetProperty("streams").EnumerateArray())
         {
             var type = Str(st, "codec_type");
             if (type == "video")
             {
+                video++;
                 int w = st.GetProperty("width").GetInt32(), h = st.GetProperty("height").GetInt32();
-                vDur = Dbl(st, "duration");
+                double streamDur = Dbl(st, "duration");
+                vDur = double.IsNaN(streamDur) ? fmtDur : streamDur;
                 long packets = long.Parse(Str(st, "nb_read_packets") is { Length: > 0 } np ? np : "0");
                 double fps = vDur > 0 ? packets / vDur : 0;
                 say($"video: {Str(st, "codec_name")} {Str(st, "codec_tag_string")} {w}x{h} {Str(st, "pix_fmt")} r={Str(st, "r_frame_rate")} avg={Str(st, "avg_frame_rate")} dur={vDur:F3}s packets={packets} (≈{fps:F2} fps) start={Str(st, "start_time")}");
                 int ew = s.UseSourceResolution ? w : s.OutputWidth, eh = s.UseSourceResolution ? h : s.OutputHeight;
                 if (w != ew || h != eh) { say($"FAIL: expected {ew}x{eh}"); pass = false; }
-                if (Math.Abs(fps - s.Fps) > s.Fps * 0.02) { say($"FAIL: frame rate {fps:F2} != {s.Fps}"); pass = false; }
-                if (expectedSeconds > 0 && Math.Abs(vDur - expectedSeconds) > 0.6) { say($"FAIL: duration {vDur:F2}s, expected ≈{expectedSeconds:F2}s"); pass = false; }
+                if (packets == 0) { say("FAIL: no video frames"); pass = false; }
+                else if (vDur > 0)
+                {
+                    if (Math.Abs(fps - s.Fps) > s.Fps * 0.02) TimingIssue($"frame rate {fps:F2} != {s.Fps}");
+                    if (expectedSeconds > 0 && Math.Abs(vDur - expectedSeconds) > 0.6) TimingIssue($"duration {vDur:F2}s, expected ≈{expectedSeconds:F2}s");
+                }
             }
             else if (type == "audio")
             {
                 audio++;
                 double aDur = Dbl(st, "duration");
-                say($"audio: {Str(st, "codec_name")} {Str(st, "sample_rate")}Hz ch={Str(st, "channels")} dur={aDur:F3}s start={Str(st, "start_time")} name={(st.TryGetProperty("tags", out var tg) && (tg.TryGetProperty("title", out var t) || tg.TryGetProperty("handler_name", out t)) ? t.GetString() : "")}");
-                if (vDur > 0 && Math.Abs(aDur - vDur) > 0.1) { say($"FAIL: audio/video duration differ by {(aDur - vDur) * 1000:F0} ms"); pass = false; }
+                long aPackets = long.Parse(Str(st, "nb_read_packets") is { Length: > 0 } anp ? anp : "0");
+                say($"audio: {Str(st, "codec_name")} {Str(st, "sample_rate")}Hz ch={Str(st, "channels")} dur={aDur:F3}s packets={aPackets} start={Str(st, "start_time")} name={(st.TryGetProperty("tags", out var tg) && (tg.TryGetProperty("title", out var t) || tg.TryGetProperty("handler_name", out t)) ? t.GetString() : "")}");
+                if (aPackets == 0) { say("FAIL: empty audio stream"); pass = false; }
+                else if (vDur > 0 && Math.Abs(aDur - vDur) > 0.1) TimingIssue($"audio/video duration differ by {(aDur - vDur) * 1000:F0} ms");
             }
         }
-        say($"format: {Str(doc.RootElement.GetProperty("format"), "format_name")} dur={Str(doc.RootElement.GetProperty("format"), "duration")} chapters={doc.RootElement.GetProperty("chapters").GetArrayLength()}");
+        int chapters = doc.RootElement.GetProperty("chapters").GetArrayLength();
+        say($"format: {Str(doc.RootElement.GetProperty("format"), "format_name")} dur={Str(doc.RootElement.GetProperty("format"), "duration")} chapters={chapters}");
+        if (video == 0) { say("FAIL: no video streams"); pass = false; }
         if (audio == 0 && (s.MicEnabled || s.DesktopAudioEnabled)) { say("FAIL: no audio streams"); pass = false; }
+        if (requireChapters && chapters == 0) { say("FAIL: expected marker chapters"); pass = false; }
         return pass;
     }
 }

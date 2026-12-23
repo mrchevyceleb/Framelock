@@ -814,6 +814,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
                 if (_pipeline != p || _replay != null || !Settings.ReplayEnabled) return;
                 _replay = new ReplayBuffer(p.Streams, Settings.ReplaySeconds);
                 p.Hub.Add(_replay);
+                p.RequestKeyframe();
                 ReplayActive = true;
                 Log.Info($"Replay buffer on ({Settings.ReplaySeconds}s)");
             }

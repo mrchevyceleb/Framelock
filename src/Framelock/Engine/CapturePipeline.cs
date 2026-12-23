@@ -95,9 +95,11 @@ public sealed class CapturePipeline : IDisposable
 
     // stats
     private long _statWorkTicks, _statWorkMax, _statLoops;
-    private long _lagged, _statFrames, _statCaptured, _lastStatTicks, _lastStatBytes, _consecutiveErrors;
+    private long _lagged, _stoppedEncoderDropped, _statFrames, _statCaptured, _lastStatTicks, _lastStatBytes, _consecutiveErrors;
     private PipelineStats _stats = new(0, 0, 0, 0, 0, 0, 0, 0, false, false, null);
     public PipelineStats Stats => _stats;
+    public long Lagged => Interlocked.Read(ref _lagged);
+    public long EncoderDropped => Interlocked.Read(ref _stoppedEncoderDropped) + (_encoder?.FramesDropped ?? 0);
 
     public event Action<string>? SourceLost;
     public event Action<string>? EncoderFailed;
@@ -329,8 +331,9 @@ public sealed class CapturePipeline : IDisposable
     {
         var enc = _encoder;
         if (enc == null) return;
-        _encoder = null;
         try { enc.Flush(); } catch (Exception ex) { Log.Warn("Encoder flush: " + ex.Message); }
+        Interlocked.Add(ref _stoppedEncoderDropped, enc.FramesDropped);
+        _encoder = null;
         enc.Dispose();
     });
 
@@ -400,7 +403,7 @@ public sealed class CapturePipeline : IDisposable
                     // Timestamps stay exact, so the previous frame just shows longer and A/V sync is unaffected.
                     long skip = behind / frameTicks;
                     n += skip;
-                    _lagged += skip;
+                    Interlocked.Add(ref _lagged, skip);
                 }
                 Interlocked.Exchange(ref _frameIndex, n);
 
@@ -591,6 +594,7 @@ public sealed class CapturePipeline : IDisposable
     private void OnEncodeError(VideoEncoder enc, Exception ex)
     {
         Log.Error("Video encoder failed", ex);
+        Interlocked.Add(ref _stoppedEncoderDropped, enc.FramesDropped);
         _encoder = null;
         try { enc.Dispose(); } catch { }
         EncoderFailed?.Invoke(ex.Message);
@@ -676,6 +680,7 @@ public sealed class CapturePipeline : IDisposable
         if (_encoder != null)
         {
             try { _encoder.Flush(); } catch (Exception ex) { Log.Warn("Encoder flush: " + ex.Message); }
+            Interlocked.Add(ref _stoppedEncoderDropped, _encoder.FramesDropped);
         }
         Hub.EndOfStream();
         _encoder?.Dispose();
