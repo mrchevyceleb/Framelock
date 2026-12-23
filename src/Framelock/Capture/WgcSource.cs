@@ -24,7 +24,7 @@ public sealed record CaptureTarget(CaptureTargetKind Kind, IntPtr Handle, Native
 /// Windows.Graphics.Capture source. Frames arrive on a free-threaded pool; the video thread polls the newest one and copies
 /// just the wanted box (region / client area) into an owned texture that the compositor samples.
 /// </summary>
-public sealed class WgcSource : IDisposable
+public sealed class WgcSource : IScreenSource
 {
     private const int BufferCount = 2;
 
@@ -37,10 +37,12 @@ public sealed class WgcSource : IDisposable
 
     private ID3D11Texture2D? _tex;
     private ID3D11ShaderResourceView? _srv;
+    private Format _texFormat;
     private long _lastClientProbe;
     private Native.RECT _clientBox;
 
     public CaptureTarget Target { get; }
+    public string BackendName => "WGC";
     public bool Hdr { get; }
     /// <summary>scRGB → SDR scale: 80 nits / SDR white level.</summary>
     public float HdrScale { get; }
@@ -49,6 +51,7 @@ public sealed class WgcSource : IDisposable
     public ID3D11ShaderResourceView? Srv => _srv;
     public bool HasFrame => _srv != null;
     public bool IsClosed { get; private set; }
+    public bool NeedsDeviceReset { get; private set; }
     public long FramesReceived { get; private set; }
 
     public WgcSource(D3DContext d3d, CaptureTarget target)
@@ -98,6 +101,7 @@ public sealed class WgcSource : IDisposable
         {
             latest?.Dispose();
             Log.Warn("TryGetNextFrame failed: " + ex.Message);
+            if (IsDeviceResetError(ex) || _d3d.Device.DeviceRemovedReason.Failure) NeedsDeviceReset = true;
             IsClosed = true;
             return false;
         }
@@ -148,6 +152,7 @@ public sealed class WgcSource : IDisposable
             {
                 try { newSession?.Dispose(); } catch { }
                 try { newPool?.Dispose(); } catch { }
+                if (IsDeviceResetError(ex) || _d3d.Device.DeviceRemovedReason.Failure) NeedsDeviceReset = true;
                 IsClosed = true;
                 Log.Error($"Could not resize capture of {Target.Name}", ex);
                 return false;
@@ -185,14 +190,23 @@ public sealed class WgcSource : IDisposable
         return new Native.RECT(l, t, rr, b);
     }
 
+    private static bool IsDeviceResetError(Exception ex)
+    {
+        int hr = ex.HResult;
+        return hr == Vortice.DXGI.ResultCode.DeviceRemoved.Code
+            || hr == Vortice.DXGI.ResultCode.DeviceReset.Code
+            || hr == unchecked((int)0x887A0006); // DXGI_ERROR_DEVICE_HUNG
+    }
+
     private void EnsureTexture(int w, int h, Format format)
     {
-        if (_tex != null && Width == w && Height == h) return;
+        if (_tex != null && Width == w && Height == h && _texFormat == format) return;
         _srv?.Dispose();
         _tex?.Dispose();
         _tex = _d3d.Device.CreateTexture2D(new Texture2DDescription(format, (uint)w, (uint)h, 1, 1,
             BindFlags.ShaderResource, ResourceUsage.Default, CpuAccessFlags.None, 1, 0, ResourceOptionFlags.None));
         _srv = _d3d.Device.CreateShaderResourceView(_tex, null);
+        _texFormat = format;
         Width = w;
         Height = h;
     }

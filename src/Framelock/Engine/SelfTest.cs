@@ -26,11 +26,13 @@ public static partial class SelfTest
             FFmpegSetup.Init();
             Say($"FFmpeg {FFmpegSetup.Version}");
             if (SilentAudioMonitor.RunSelfChecks(Say) != 0) throw new Exception("SilentAudioMonitor checks failed");
+            if (CaptureHealthMonitor.RunSelfChecks(Say) != 0) throw new Exception("CaptureHealthMonitor checks failed");
             Ui.RegionSelectorWindow.RunSelfChecks();
             Say("Region picker checks passed: every picker opens on Free");
             Graphics.OverlayAnimator.RunSelfChecks();
             Say("Overlay animation checks passed");
             Say(VerifyOverlayMotionBlurGpu());
+            Say(VerifySourceProbeGpu());
             await EncoderCatalog.ProbeAsync();
             Say("Encoders: " + string.Join(", ", EncoderCatalog.Available.Select(e => e.Id)));
 
@@ -85,6 +87,8 @@ public static partial class SelfTest
                 Say($"GPU load running ({iters} iters)");
             }
             var rc = new RecorderController(new SettingsStore(s), Application.Current.Dispatcher);
+            if (string.Equals(Opt("backend", "wgc"), "dxgi", StringComparison.OrdinalIgnoreCase))
+                rc.ForceDxgiBackend = true;
             var saved = new List<string>();
             rc.Notify += n =>
             {
@@ -127,7 +131,7 @@ public static partial class SelfTest
             await Task.Delay(300);
             expected += 0.3;
             var st = rc.Stats;
-            Say($"Stats: out {st?.OutputFps:F1} fps, capture {st?.CaptureFps:F1} fps, lagged {st?.Lagged}, enc dropped {st?.EncoderDropped}, {st?.VideoMbps:F1} Mbps, work {st?.WorkMsAvg:F2}/{st?.WorkMsMax:F1} ms, source {st?.SourceWidth}x{st?.SourceHeight} hdr={st?.Hdr}, {st?.EncoderLabel}");
+            Say($"Stats: backend={st?.BackendName ?? "-"}, out {st?.OutputFps:F1} fps, capture {st?.CaptureFps:F1} fps, lagged {st?.Lagged}, enc dropped {st?.EncoderDropped}, {st?.VideoMbps:F1} Mbps, work {st?.WorkMsAvg:F2}/{st?.WorkMsMax:F1} ms, source {st?.SourceWidth}x{st?.SourceHeight} hdr={st?.Hdr}, {st?.EncoderLabel}");
             Say($"Audio: desktop={rc.Pipeline?.Audio.DesktopStatus} mic={rc.Pipeline?.Audio.MicStatus} (id={s.MicDeviceId ?? "default"}, name={s.MicDeviceName ?? "-"})");
             if (s.ReplayEnabled) await rc.SaveReplayAsync();
             await rc.StopRecordingAsync();

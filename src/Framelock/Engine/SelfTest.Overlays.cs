@@ -3,6 +3,8 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Framelock.Core;
 using Framelock.Graphics;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
 using Vortice.Mathematics;
 
 namespace Framelock.Engine;
@@ -72,6 +74,80 @@ public static partial class SelfTest
         Expect(Lum(zoom, CardX + CardW + 40, MidY) == 0 && Lum(zoom, CardX + CardW / 2, CardY + CardH + 40) == 0, "pixels far from the zoom streak stay black");
 
         return $"GPU motion blur verified on {d3d.AdapterName}: streak {right12}/{right28} right, {left12} left; zoom {zr}/{zb}";
+    }
+
+    /// <summary>
+    /// Runs the 32x18 GPU source probe shader on real D3D11 textures matching four key cases: solid black, solid black
+    /// with a bright 32x32 cursor (the wedged-DWM signature), dark-mode UI, and normal content. Throws on failure.
+    /// </summary>
+    public static string VerifySourceProbeGpu()
+    {
+        const int W = 1920, H = 1080;
+        using var d3d = D3DContext.CreateForMonitor(DisplayInfo.GetAll().First(d => d.IsPrimary).Handle);
+        using var comp = new Compositor(d3d, 640, 360);
+        var probe = new byte[Compositor.SourceProbeWidth * Compositor.SourceProbeHeight * 4];
+
+        FrameSignalSample ProbeTexture(byte[] bgra, bool cursorBakedIn)
+        {
+            var desc = new Texture2DDescription(Format.B8G8R8A8_UNorm, W, H, 1, 1,
+                BindFlags.ShaderResource, ResourceUsage.Immutable, CpuAccessFlags.None, 1, 0, ResourceOptionFlags.None);
+            ID3D11Texture2D tex;
+            unsafe
+            {
+                fixed (byte* p = bgra)
+                    tex = d3d.Device.CreateTexture2D(desc, new SubresourceData((nint)p, (uint)(W * 4)));
+            }
+            using (tex)
+            using (var srv = d3d.Device.CreateShaderResourceView(tex, null))
+            {
+                if (!comp.ProbeSourceFrame(srv, W, H, false, 1f, probe, wait: true))
+                    throw new InvalidOperationException("GPU source probe readback returned false");
+                return CaptureHealthMonitor.ClassifyFrameGrid(
+                    probe, Compositor.SourceProbeWidth, Compositor.SourceProbeHeight, W, H, cursorBakedIn);
+            }
+        }
+
+        static void Expect(bool pass, string what) { if (!pass) throw new InvalidOperationException("GPU source probe check failed: " + what); }
+
+        // 1. Solid black 1080p source
+        var black = new byte[W * H * 4];
+        for (int i = 3; i < black.Length; i += 4) black[i] = 255;
+        var sBlack = ProbeTexture(black, cursorBakedIn: true);
+        Expect(sBlack.IsBlack && sBlack.LitCells == 0, $"solid black must classify as black (got lit={sBlack.LitCells}, max={sBlack.MaxChannel})");
+
+        // 2. Solid black + bright 32x32 cursor at (800, 500) -> exact wedged-WGC signature
+        var cursorOnly = (byte[])black.Clone();
+        for (int y = 500; y < 532; y++)
+            for (int x = 800; x < 832; x++)
+            {
+                int i = (y * W + x) * 4;
+                cursorOnly[i] = cursorOnly[i + 1] = cursorOnly[i + 2] = 255;
+            }
+        var sCursor = ProbeTexture(cursorOnly, cursorBakedIn: true);
+        Expect(sCursor.IsBlack, $"solid black + 32x32 cursor must still classify as black (got lit={sCursor.LitCells}, max={sCursor.MaxChannel})");
+
+        // 3. Dark-mode app UI (#181A20 background across the screen)
+        var darkUi = new byte[W * H * 4];
+        for (int i = 0; i < darkUi.Length; i += 4)
+        {
+            darkUi[i] = 0x20; darkUi[i + 1] = 0x1A; darkUi[i + 2] = 0x18; darkUi[i + 3] = 255;
+        }
+        var sDarkUi = ProbeTexture(darkUi, cursorBakedIn: true);
+        Expect(!sDarkUi.IsBlack && sDarkUi.LitCells == Compositor.SourceProbeWidth * Compositor.SourceProbeHeight,
+            $"dark-mode UI must NOT classify as black (got isBlack={sDarkUi.IsBlack}, lit={sDarkUi.LitCells})");
+
+        // 4. Normal desktop frame with a bright window strip
+        var normal = (byte[])black.Clone();
+        for (int y = 120; y < 780; y++)
+            for (int x = 200; x < 1400; x++)
+            {
+                int i = (y * W + x) * 4;
+                normal[i] = 180; normal[i + 1] = 140; normal[i + 2] = 90;
+            }
+        var sNormal = ProbeTexture(normal, cursorBakedIn: true);
+        Expect(!sNormal.IsBlack && sNormal.LitCells > 20, $"normal window content must NOT classify as black (got lit={sNormal.LitCells})");
+
+        return $"GPU source probe verified on {d3d.AdapterName}: black lit={sBlack.LitCells}, black+cursor lit={sCursor.LitCells} (black={sCursor.IsBlack}), darkUi lit={sDarkUi.LitCells}, normal lit={sNormal.LitCells}";
     }
 
     /// <summary>An opaque cyan card with a 4 px white border, premultiplied BGRA.</summary>

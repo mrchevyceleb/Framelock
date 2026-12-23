@@ -24,6 +24,7 @@ public sealed record PipelineStats(double OutputFps, double CaptureFps, long Fra
     /// <summary>Average / worst time the video thread spent on one frame (capture + compose + encode submit).</summary>
     public double WorkMsAvg { get; init; }
     public double WorkMsMax { get; init; }
+    public string? BackendName { get; init; }
 }
 
 /// <summary>
@@ -53,10 +54,21 @@ public sealed class CapturePipeline : IDisposable
     private Task? _encOpen;
     private volatile bool _stop, _loopDone;
 
-    private WgcSource? _source;
+    private sealed record TargetRequest(CaptureTarget? Target, bool PreferDxgi, int Generation);
+    private IScreenSource? _source;
     private CaptureTarget? _target;
-    private volatile CaptureTarget? _requestedTarget;
-    private bool _targetDirty;
+    private bool _sourcePreferDxgi;
+    private int _appliedGeneration;
+    private volatile TargetRequest? _requestedTarget;
+    private volatile bool _targetDirty;
+    private bool _dxgiFailedForTarget;
+    private int _sourceGeneration;
+    private int _deviceLostRaised;
+    private long _lastProbeTicks;
+    private long _lastDeviceCheckTicks;
+    private readonly byte[] _probeWork = new byte[Compositor.SourceProbeWidth * Compositor.SourceProbeHeight * 4];
+    private readonly object _signalLock = new();
+    private CaptureSignalSnapshot _latestSignal = new(0, "WGC", false, false, default);
 
     private VideoEncoder? _encoder;
     private StreamInfo? _videoStream;
@@ -89,9 +101,13 @@ public sealed class CapturePipeline : IDisposable
 
     public event Action<string>? SourceLost;
     public event Action<string>? EncoderFailed;
+    public event Action<int>? DeviceLost;
     public event Action<Exception>? Fatal;
     /// <summary>Raised on the video thread when the last webcam overlay finishes leaving, so the camera can stop.</summary>
     public event Action? WebcamOverlayExited;
+
+    public int SourceGeneration => Volatile.Read(ref _sourceGeneration);
+    public CaptureSignalSnapshot LatestSignal { get { lock (_signalLock) return _latestSignal; } }
 
     public IReadOnlyList<StreamInfo> Streams => _videoStream == null ? _audioStreams : new[] { _videoStream }.Concat(_audioStreams).ToList();
     public bool EncoderRunning => _encoder != null;
@@ -149,7 +165,110 @@ public sealed class CapturePipeline : IDisposable
 
     // ------------------------------------------------------------------ control (any thread)
 
-    public void SetTarget(CaptureTarget? target) { _requestedTarget = target; _targetDirty = true; }
+    public void SetTarget(CaptureTarget? target, bool preferDxgi = false)
+    {
+        int gen = Interlocked.Increment(ref _sourceGeneration);
+        _requestedTarget = new TargetRequest(target, preferDxgi, gen);
+        _targetDirty = true;
+    }
+
+    /// <summary>Recreates the active capture source in-place on the video thread (used to clear wedged WGC sessions).</summary>
+    public Task RecycleCaptureAsync()
+    {
+        int gen = Interlocked.Increment(ref _sourceGeneration);
+        return RunOnVideoThread(() =>
+        {
+            var t = _target;
+            if (t == null || _deviceLostRaised != 0) return;
+            Log.Warn($"Recycling {_source?.BackendName ?? "capture"} source for {t.Name}");
+            _source?.Dispose();
+            _source = null;
+            _comp.ResetSourceProbe();
+            _appliedGeneration = gen;
+            try
+            {
+                _source = OpenSource(t, _sourcePreferDxgi);
+                PublishSignal(gen, _source.BackendName, _source.HasFrame, _dxgiFailedForTarget, default);
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Capture recycle failed for {t.Name}", ex);
+                PublishSignal(gen, _sourcePreferDxgi ? "DXGI" : "WGC", false, _dxgiFailedForTarget, default);
+                if (!CheckDeviceRemoved()) SourceLost?.Invoke($"Can't capture {t.Name}: {ex.Message}");
+            }
+        });
+    }
+
+    /// <summary>Switches a monitor/region target to DXGI Desktop Duplication on the video thread.</summary>
+    public Task SwitchToDxgiAsync()
+    {
+        int gen = Interlocked.Increment(ref _sourceGeneration);
+        return RunOnVideoThread(() =>
+        {
+            var t = _target;
+            if (t == null || t.Kind != CaptureTargetKind.Monitor || _deviceLostRaised != 0)
+            {
+                _appliedGeneration = gen;
+                return;
+            }
+            _source?.Dispose();
+            _source = null;
+            _comp.ResetSourceProbe();
+            _appliedGeneration = gen;
+            try
+            {
+                _source = new DxgiDuplicationSource(D3D, t);
+                _sourcePreferDxgi = true;
+                _dxgiFailedForTarget = false;
+                Log.Warn($"Switched capture of {t.Name} to DXGI Desktop Duplication fallback");
+                PublishSignal(gen, _source.BackendName, _source.HasFrame, false, default);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"DXGI Desktop Duplication unavailable for {t.Name}: {ex.Message}");
+                _dxgiFailedForTarget = true;
+                if (!CheckDeviceRemoved())
+                {
+                    try { _source = new WgcSource(D3D, t); }
+                    catch (Exception wex) { Log.Warn($"WGC restore after DXGI failure failed: {wex.Message}"); }
+                }
+                PublishSignal(gen, _source?.BackendName ?? "WGC", _source?.HasFrame ?? false, true, default);
+            }
+        });
+    }
+
+    private IScreenSource OpenSource(CaptureTarget t, bool preferDxgi)
+    {
+        if (preferDxgi && t.Kind == CaptureTargetKind.Monitor)
+        {
+            try { return new DxgiDuplicationSource(D3D, t); }
+            catch (Exception ex)
+            {
+                Log.Warn($"Preferred DXGI capture unavailable for {t.Name} ({ex.Message}); trying WGC");
+                _dxgiFailedForTarget = true;
+            }
+        }
+        return new WgcSource(D3D, t);
+    }
+
+    private void PublishSignal(int gen, string backend, bool hasFrame, bool dxgiFailed, FrameSignalSample sample)
+    {
+        lock (_signalLock)
+            _latestSignal = new CaptureSignalSnapshot(gen, backend, hasFrame, dxgiFailed, sample);
+    }
+
+    private bool CheckDeviceRemoved()
+    {
+        if (_deviceLostRaised != 0) return true;
+        var reason = D3D.Device.DeviceRemovedReason;
+        if (reason.Success) return false;
+        if (Interlocked.Exchange(ref _deviceLostRaised, 1) == 0)
+        {
+            Log.Warn($"D3D11 device removed/reset detected (HRESULT 0x{reason.Code:X8})");
+            DeviceLost?.Invoke(reason.Code);
+        }
+        return true;
+    }
 
     /// <summary>Forces a keyframe on the next frame and returns the timeline time (µs) cuts should use.</summary>
     public long RequestKeyframe()
@@ -298,6 +417,7 @@ public sealed class CapturePipeline : IDisposable
                 catch (Exception ex)
                 {
                     Log.Error($"Frame {n} failed", ex);
+                    if (CheckDeviceRemoved()) break;
                     if (++_consecutiveErrors > 30) { Fatal?.Invoke(ex); break; }
                 }
                 n++;
@@ -316,24 +436,47 @@ public sealed class CapturePipeline : IDisposable
 
     private void RenderFrame(long n)
     {
+        if (_deviceLostRaised != 0) return;
+
+        long nowTicks = Stopwatch.GetTimestamp();
+        if (nowTicks - _lastDeviceCheckTicks >= Freq / 2)
+        {
+            _lastDeviceCheckTicks = nowTicks;
+            if (CheckDeviceRemoved()) return;
+        }
+
         if (_targetDirty)
         {
             _targetDirty = false;
-            var t = _requestedTarget;
-            if (t != _target)
+            var req = _requestedTarget;
+            var t = req?.Target;
+            bool preferDxgi = req?.PreferDxgi ?? false;
+            int gen = req?.Generation ?? Volatile.Read(ref _sourceGeneration);
+            if (t != _target || (t != null && preferDxgi != _sourcePreferDxgi))
             {
                 _source?.Dispose();
                 _source = null;
                 _target = t;
+                _sourcePreferDxgi = preferDxgi;
+                _dxgiFailedForTarget = false;
+                _comp.ResetSourceProbe();
+                _appliedGeneration = gen;
                 if (t != null)
                 {
-                    try { _source = new WgcSource(D3D, t); }
+                    try { _source = OpenSource(t, preferDxgi); }
                     catch (Exception ex)
                     {
                         Log.Error($"Could not start capture of {t.Name}", ex);
-                        SourceLost?.Invoke($"Can't capture {t.Name}: {ex.Message}");
+                        if (!CheckDeviceRemoved())
+                            SourceLost?.Invoke($"Can't capture {t.Name}: {ex.Message}");
                     }
                 }
+                PublishSignal(gen, _source?.BackendName ?? (preferDxgi ? "DXGI" : "WGC"), _source?.HasFrame ?? false, _dxgiFailedForTarget, default);
+            }
+            else
+            {
+                _appliedGeneration = gen;
+                PublishSignal(gen, _source?.BackendName ?? (preferDxgi ? "DXGI" : "WGC"), _source?.HasFrame ?? false, _dxgiFailedForTarget, default);
             }
         }
 
@@ -341,6 +484,18 @@ public sealed class CapturePipeline : IDisposable
         if (src != null)
         {
             if (src.Update()) _statCaptured++;
+            if (src.NeedsDeviceReset)
+            {
+                src.Dispose();
+                _source = null;
+                src = null;
+                if (!CheckDeviceRemoved() && Interlocked.Exchange(ref _deviceLostRaised, 1) == 0)
+                {
+                    Log.Warn("Capture backend requested D3D11 device reset");
+                    DeviceLost?.Invoke(Vortice.DXGI.ResultCode.DeviceReset.Code);
+                }
+                return;
+            }
             if (src.IsClosed)
             {
                 Log.Info($"Capture target closed: {src.Target.Name}");
@@ -349,6 +504,37 @@ public sealed class CapturePipeline : IDisposable
                 _source = null;
                 _target = null;
                 src = null;
+            }
+        }
+
+        // Probe the raw captured source (before overlays) every 250ms, even when preview is off or capture bar is open.
+        if (!WebcamOnly && src != null && nowTicks - _lastProbeTicks >= Freq / 4)
+        {
+            _lastProbeTicks = nowTicks;
+            int gen = _appliedGeneration;
+            if (src.HasFrame && src.Srv != null)
+            {
+                if (_comp.ProbeSourceFrame(src.Srv, src.Width, src.Height, src.Hdr, src.HdrScale, _probeWork))
+                {
+                    // DXGI renders the hardware cursor separately as an overlay, so its raw desktop texture has no cursor baked in.
+                    bool cursorBakedIn = src is WgcSource && src.Target.Cursor;
+                    var sample = CaptureHealthMonitor.ClassifyFrameGrid(
+                        _probeWork, Compositor.SourceProbeWidth, Compositor.SourceProbeHeight, src.Width, src.Height, cursorBakedIn);
+                    PublishSignal(gen, src.BackendName, true, _dxgiFailedForTarget, sample);
+                }
+                else
+                {
+                    // First probe slot is in flight; keep HasFrame updated without fabricating a black sample.
+                    lock (_signalLock)
+                    {
+                        if (_latestSignal.Generation != gen || !_latestSignal.HasFrame)
+                            _latestSignal = new CaptureSignalSnapshot(gen, src.BackendName, true, _dxgiFailedForTarget, default);
+                    }
+                }
+            }
+            else
+            {
+                PublishSignal(gen, src.BackendName, false, _dxgiFailedForTarget, default);
             }
         }
 
@@ -371,7 +557,7 @@ public sealed class CapturePipeline : IDisposable
         var layout = SourceLayout.Compute(sw, sh, Config.Width, Config.Height, _settings.ScaleMode);
         if (WebcamOnly && _settings.WebcamMirror) layout = layout with { U0 = layout.U1, U1 = layout.U0 };
         _comp.Compose(WebcamOnly ? _webcamTexture.Srv : src?.HasFrame == true ? src.Srv : null, sw, sh,
-            !WebcamOnly && (src?.Hdr ?? false), src?.HdrScale ?? 1f, layout, _settings.ScaleFilter, _bg, BuildOverlayDraws(n));
+            !WebcamOnly && (src?.Hdr ?? false), src?.HdrScale ?? 1f, layout, _settings.ScaleFilter, _bg, BuildOverlayDraws(n, src, layout));
 
         // ---- encode ----
         var enc = _encoder;
@@ -413,9 +599,11 @@ public sealed class CapturePipeline : IDisposable
     private readonly List<OverlayDraw> _draws = new();
     private readonly OverlayAnimator _overlayAnimator = new();
 
-    private List<OverlayDraw> BuildOverlayDraws(long n)
+    private List<OverlayDraw> BuildOverlayDraws(long n, IScreenSource? src, in SourceLayout layout)
     {
         _draws.Clear();
+        if (!WebcamOnly && src != null && src.TryGetCursorDraw(layout, out var cursorDraw))
+            _draws.Add(cursorDraw);
         if (Overlays is not { } list) return _draws;
         long frameUs = FrameTimeUs(n);
         // Every overlay steps, drawable or not. Webcam overlays wait for the first camera frame before they animate.
@@ -456,6 +644,7 @@ public sealed class CapturePipeline : IDisposable
         {
             WorkMsAvg = _statLoops > 0 ? _statWorkTicks * 1000.0 / Freq / _statLoops : 0,
             WorkMsMax = _statWorkMax * 1000.0 / Freq,
+            BackendName = WebcamOnly ? "Webcam" : _source?.BackendName,
         };
         _statWorkTicks = _statWorkMax = _statLoops = 0;
         _statFrames = 0;

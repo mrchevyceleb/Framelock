@@ -87,8 +87,19 @@ public sealed class HudWindow : Window
         var stopIcon = new Rectangle { Width = 11, Height = 11, RadiusX = 2, RadiusY = 2, Fill = Placement.Res("RecBrush") };
         var stop = MakeButton(stopIcon, "Stop recording", () => _ = rec.StopRecordingAsync());
 
+        // BLACK SCREEN / NO VIDEO (red): clicking relaunches Framelock cleanly after saving any active recording.
+        var (videoWarn, videoWarnText) = MakeWarnPill(rec.VideoAlertText, severe: true);
+        videoWarnText.SetBinding(TextBlock.TextProperty, new Binding(nameof(RecorderController.VideoAlertText)) { Source = rec });
+        videoWarn.SetBinding(VisibilityProperty, new Binding(nameof(RecorderController.VideoAlertText)) { Source = rec, Converter = new NullToVisibility() });
+        videoWarn.SetBinding(ToolTipProperty, new Binding(nameof(RecorderController.VideoAlertTooltip)) { Source = rec });
+        videoWarn.MouseLeftButtonDown += (_, e) =>
+        {
+            e.Handled = true; // not a drag of the HUD
+            rec.RequestRelaunch();
+        };
+
         // NO MIC, NO AUDIO, MIC SILENT (red) or MIC MUTED (amber). Clicking unmutes when that's the fix.
-        var (audioWarn, warnText) = MakeAudioWarnPill(rec.AudioAlertText, rec.AudioAlertSevere);
+        var (audioWarn, warnText) = MakeWarnPill(rec.AudioAlertText, rec.AudioAlertSevere);
         warnText.SetBinding(TextBlock.TextProperty, new Binding(nameof(RecorderController.AudioAlertText)) { Source = rec });
         audioWarn.SetBinding(VisibilityProperty, new Binding(nameof(RecorderController.AudioAlertText)) { Source = rec, Converter = new NullToVisibility() });
         audioWarn.SetBinding(ToolTipProperty, new Binding(nameof(RecorderController.AudioAlertTooltip)) { Source = rec });
@@ -103,6 +114,7 @@ public sealed class HudWindow : Window
         row.Children.Add(dot);
         row.Children.Add(time);
         row.Children.Add(size);
+        row.Children.Add(videoWarn);
         row.Children.Add(audioWarn);
         row.Children.Add(pause);
         row.Children.Add(marker);
@@ -129,7 +141,7 @@ public sealed class HudWindow : Window
             if (e.PropertyName == nameof(RecorderController.State))
                 dot.Fill = Placement.Res(rec.IsPaused ? "WarnBrush" : "RecBrush");
             else if (e.PropertyName == nameof(RecorderController.AudioAlertSevere))
-                StyleAudioWarn(audioWarn, warnText, rec.AudioAlertSevere);
+                StyleWarnPill(audioWarn, warnText, rec.AudioAlertSevere);
         };
 
         SourceInitialized += (_, _) =>
@@ -152,7 +164,7 @@ public sealed class HudWindow : Window
         };
     }
 
-    private static (Border Pill, TextBlock Text) MakeAudioWarnPill(string text, bool severe)
+    private static (Border Pill, TextBlock Text) MakeWarnPill(string text, bool severe)
     {
         var label = new TextBlock { Text = text, FontSize = 11, FontWeight = FontWeights.Bold };
         var pill = new Border
@@ -160,11 +172,11 @@ public sealed class HudWindow : Window
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(7, 2, 7, 2), Margin = new Thickness(4, 0, 4, 0),
             VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand, Child = label,
         };
-        StyleAudioWarn(pill, label, severe);
+        StyleWarnPill(pill, label, severe);
         return (pill, label);
     }
 
-    private static void StyleAudioWarn(Border pill, TextBlock label, bool severe)
+    private static void StyleWarnPill(Border pill, TextBlock label, bool severe)
     {
         var brush = Placement.Res(severe ? "RecBrush" : "WarnBrush");
         pill.BorderBrush = brush;
@@ -172,14 +184,14 @@ public sealed class HudWindow : Window
         label.Foreground = brush;
     }
 
-    /// <summary>Dev aid for <c>--capturebarshot</c>: the recording pill with an audio warning badge, rendered off-screen.</summary>
+    /// <summary>Dev aid for <c>--capturebarshot</c>: the recording pill with a warning badge, rendered off-screen.</summary>
     internal static void RenderHudPreview(string path, string badgeText, bool severe)
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal };
         row.Children.Add(new Ellipse { Width = 10, Height = 10, Fill = Placement.Res("RecBrush"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 10, 0) });
         row.Children.Add(new TextBlock { Text = "04:27", FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Placement.Res("TextBrush"), VerticalAlignment = VerticalAlignment.Center, MinWidth = 64 });
         row.Children.Add(new TextBlock { Text = "182 MB", FontSize = 11.5, Foreground = Placement.Res("TextMutedBrush"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 1, 6, 0), MinWidth = 48 });
-        row.Children.Add(MakeAudioWarnPill(badgeText, severe).Pill);
+        row.Children.Add(MakeWarnPill(badgeText, severe).Pill);
         row.Children.Add(MakeButton(new TextBlock { Text = "\uE769", FontFamily = Placement.IconFont, FontSize = 13 }, "Pause / resume", () => { }));
         row.Children.Add(MakeButton(new TextBlock { Text = "\uE7C1", FontFamily = Placement.IconFont, FontSize = 13 }, "Add marker", () => { }));
         row.Children.Add(MakeButton(new Rectangle { Width = 11, Height = 11, RadiusX = 2, RadiusY = 2, Fill = Placement.Res("RecBrush") }, "Stop recording", () => { }));

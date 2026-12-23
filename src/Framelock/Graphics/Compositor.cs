@@ -21,6 +21,12 @@ public readonly record struct OverlayDraw(OverlayBitmap? Bitmap, float X, float 
     public float BlurPxY { get; init; }
     /// <summary>Radial streak as a fraction of the overlay size, positive while it grows.</summary>
     public float ZoomBlur { get; init; }
+    /// <summary>Optional sub-rect in UV space (used to clip a hardware cursor overlay to the visible source area).</summary>
+    public bool HasUvCrop { get; init; }
+    public float U0 { get; init; }
+    public float V0 { get; init; }
+    public float U1 { get; init; }
+    public float V1 { get; init; }
 }
 
 /// <summary>Where the captured image lands in the output frame.</summary>
@@ -111,6 +117,13 @@ public sealed class Compositor : IDisposable
     private readonly long[] _previewStagingSerial = new long[3];
     private long _previewSerial;
 
+    public const int SourceProbeWidth = 32;
+    public const int SourceProbeHeight = 18;
+    private readonly ID3D11Texture2D _probeRt;
+    private readonly ID3D11RenderTargetView _probeRtv;
+    private readonly ID3D11Texture2D[] _probeStaging = new ID3D11Texture2D[2];
+    private long _probeSerial;
+
     private readonly Dictionary<OverlayBitmap, (ID3D11Texture2D tex, ID3D11ShaderResourceView srv, long lastUsed)> _overlayCache = new(ReferenceEqualityComparer.Instance);
     private long _frameCounter;
 
@@ -184,6 +197,14 @@ public sealed class Compositor : IDisposable
         _previewRtv = _dev.CreateRenderTargetView(_previewRt, null);
         for (int i = 0; i < _previewStaging.Length; i++)
             _previewStaging[i] = _dev.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, (uint)PreviewWidth, (uint)PreviewHeight, 1, 1,
+                BindFlags.None, ResourceUsage.Staging, CpuAccessFlags.Read, 1, 0, ResourceOptionFlags.None));
+
+        // Tiny 32x18 probe surface for zero-stall black-screen detection directly on the captured source before overlays.
+        _probeRt = _dev.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, SourceProbeWidth, SourceProbeHeight, 1, 1,
+            BindFlags.RenderTarget, ResourceUsage.Default, CpuAccessFlags.None, 1, 0, ResourceOptionFlags.None));
+        _probeRtv = _dev.CreateRenderTargetView(_probeRt, null);
+        for (int i = 0; i < _probeStaging.Length; i++)
+            _probeStaging[i] = _dev.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, SourceProbeWidth, SourceProbeHeight, 1, 1,
                 BindFlags.None, ResourceUsage.Staging, CpuAccessFlags.Read, 1, 0, ResourceOptionFlags.None));
     }
 
@@ -263,7 +284,11 @@ public sealed class Compositor : IDisposable
                 if (srv == null) continue;
                 int tw = o.Texture != null ? o.TextureWidth : o.Bitmap!.Width;
                 int th = o.Texture != null ? o.TextureHeight : o.Bitmap!.Height;
-                float x = o.X, y = o.Y, w = o.W, h = o.H, u0 = o.Mirror ? 1 : 0, u1 = 1 - u0, v0 = 0, v1 = 1;
+                float x = o.X, y = o.Y, w = o.W, h = o.H;
+                float u0 = o.HasUvCrop ? o.U0 : (o.Mirror ? 1 : 0);
+                float u1 = o.HasUvCrop ? o.U1 : (1 - u0);
+                float v0 = o.HasUvCrop ? o.V0 : 0;
+                float v1 = o.HasUvCrop ? o.V1 : 1;
                 var misc = new Vector4(Math.Clamp(o.Opacity, 0, 1), 1, 1, 1);
                 bool hasBlur = MathF.Abs(o.BlurPxX) > 0.35f || MathF.Abs(o.BlurPxY) > 0.35f || MathF.Abs(o.ZoomBlur) > 0.002f;
                 if (hasBlur)
@@ -380,6 +405,45 @@ public sealed class Compositor : IDisposable
         return ReadStaging(_previewStaging[readSlot], PreviewWidth, PreviewHeight, dest, wait: false);
     }
 
+    /// <summary>Discards any in-flight source probe slots (call when switching or recycling the capture source).</summary>
+    public void ResetSourceProbe() => _probeSerial = 0;
+
+    /// <summary>
+    /// Downsamples the raw captured source (before overlays) into a 32x18 BGRA grid for black-screen detection.
+    /// Uses 2-slot double buffering so normal probing never stalls the GPU; pass <paramref name="wait"/>=true for synchronous self-tests.
+    /// </summary>
+    public bool ProbeSourceFrame(ID3D11ShaderResourceView source, int srcW, int srcH, bool hdr, float hdrScale, byte[] dest, bool wait = false)
+    {
+        if (srcW <= 0 || srcH <= 0) return false;
+        BeginPass(_probeRtv, SourceProbeWidth, SourceProbeHeight);
+        _ctx.OMSetBlendState(_opaque);
+        _ctx.PSSetShader(_psArea);
+        _ctx.PSSetShaderResource(0, source);
+        float rx = MathF.Max(1f, (float)srcW / SourceProbeWidth);
+        float ry = MathF.Max(1f, (float)srcH / SourceProbeHeight);
+        SetParams(new Params
+        {
+            DstRect = new Vector4(-1, 1, 1, -1),
+            SrcRect = new Vector4(0, 0, 1, 1),
+            SrcSize = new Vector4(srcW, srcH, 1f / srcW, 1f / srcH),
+            Misc = new Vector4(1f, rx, ry, hdrScale),
+            Misc2 = new Vector4(hdr ? 1f : 0f, 1f / SourceProbeWidth, 1f / SourceProbeHeight, 0),
+        });
+        _ctx.Draw(4, 0);
+        _ctx.PSSetShaderResource(0, null!);
+        _ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!, null);
+
+        int slot = (int)(_probeSerial % _probeStaging.Length);
+        _ctx.CopyResource(_probeStaging[slot], _probeRt);
+        _probeSerial++;
+        _ctx.Flush();
+
+        if (wait) return ReadStaging(_probeStaging[slot], SourceProbeWidth, SourceProbeHeight, dest, wait: true);
+        if (_probeSerial < 2) return false;
+        int readSlot = (int)(_probeSerial % _probeStaging.Length);
+        return ReadStaging(_probeStaging[readSlot], SourceProbeWidth, SourceProbeHeight, dest, wait: false);
+    }
+
     private unsafe bool ReadStaging(ID3D11Texture2D staging, int w, int h, byte[] dest, bool wait = true)
     {
         if (_ctx.Map(staging, 0, MapMode.Read, wait ? Vortice.Direct3D11.MapFlags.None : Vortice.Direct3D11.MapFlags.DoNotWait, out MappedSubresource m).Failure)
@@ -452,6 +516,8 @@ public sealed class Compositor : IDisposable
     {
         foreach (var e in _overlayCache.Values) { e.srv.Dispose(); e.tex.Dispose(); }
         _overlayCache.Clear();
+        foreach (var s in _probeStaging) s?.Dispose();
+        _probeRtv.Dispose(); _probeRt.Dispose();
         foreach (var s in _previewStaging) s?.Dispose();
         _previewRtv.Dispose(); _previewRt.Dispose();
         _lumaRtv?.Dispose(); _chromaRtv?.Dispose(); _nv12?.Dispose();
