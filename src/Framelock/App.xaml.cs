@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Threading;
@@ -16,6 +17,7 @@ public partial class App : Application
     private const string ActivateEventName = "Framelock.Activate.v1";
     private Mutex? _mutex;
     private EventWaitHandle? _activate;
+    private bool _exiting;
 
     public static SettingsStore Store { get; private set; } = null!;
     public static RecorderController Recorder { get; private set; } = null!;
@@ -83,9 +85,22 @@ public partial class App : Application
             Shutdown(rc);
             return;
         }
+        if (e.Args.Contains("--capturecheck"))
+        {
+            // Dev aid: replays black-screen detection, recovery escalation and real GPU probe checks. Report: logs/capturecheck.txt. Runs beside a live instance.
+            var lines = new List<string>();
+            void Say(string line) { lines.Add(line); Log.Info("[capturecheck] " + line); }
+            int rc = CaptureHealthMonitor.RunSelfChecks(Say);
+            try { Say(SelfTest.VerifySourceProbeGpu()); }
+            catch (Exception ex) { Say("FAIL GPU source probe: " + ex.Message); Log.Error("capturecheck GPU probe failed", ex); rc = 1; }
+            File.WriteAllLines(Path.Combine(Paths.Logs, "capturecheck.txt"), lines);
+            Log.Shutdown();
+            Shutdown(rc);
+            return;
+        }
         if (e.Args.FirstOrDefault(a => a.StartsWith("--capturebarshot=")) is { } cb)
         {
-            // Dev aid: the capture bar in four states and the HUD audio badges as PNGs, rendered off-screen. Runs beside a live instance.
+            // Dev aid: the capture bar in four states and the HUD warning badges as PNGs, rendered off-screen. Runs beside a live instance.
             int rc = 0;
             try
             {
@@ -94,6 +109,7 @@ public partial class App : Application
                 Ui.HudWindow.RenderHudPreview(Path.Combine(dir, "hud-mic-muted.png"), "MIC MUTED", false);
                 Ui.HudWindow.RenderHudPreview(Path.Combine(dir, "hud-mic-silent.png"), "MIC SILENT", true);
                 Ui.HudWindow.RenderHudPreview(Path.Combine(dir, "hud-no-audio.png"), "NO AUDIO", true);
+                Ui.HudWindow.RenderHudPreview(Path.Combine(dir, "hud-black-screen.png"), "BLACK SCREEN", true);
             }
             catch (Exception ex) { Log.Error("capturebarshot failed", ex); rc = 1; }
             Log.Shutdown();
@@ -125,9 +141,18 @@ public partial class App : Application
         _mutex = new Mutex(true, MutexName, out bool first);
         if (!first)
         {
-            try { EventWaitHandle.OpenExisting(ActivateEventName).Set(); } catch { }
-            Shutdown();
-            return;
+            bool acquired = false;
+            if (e.Args.Contains("--relaunch"))
+            {
+                try { acquired = _mutex.WaitOne(5000); }
+                catch (AbandonedMutexException) { acquired = true; }
+            }
+            if (!acquired)
+            {
+                try { EventWaitHandle.OpenExisting(ActivateEventName).Set(); } catch { }
+                Shutdown();
+                return;
+            }
         }
         Updates = new UpdateService();
         Updates.ApplyPendingAtStartup(e.Args, MutexName);
@@ -176,11 +201,41 @@ public partial class App : Application
 
     public void Quit()
     {
+        if (_exiting) return;
+        _exiting = true;
         Updates?.Stop();
         try { Recorder?.Shutdown(); } catch (Exception ex) { Log.Error("Shutdown failed", ex); }
         try { Store?.SaveNow(); } catch { }
         Log.Shutdown();
         Shutdown();
+    }
+
+    /// <summary>Stops capture cleanly, releases the single-instance lock, starts a fresh process, and exits.</summary>
+    public void Relaunch()
+    {
+        if (_exiting) return;
+        _exiting = true;
+        Updates?.Stop();
+        try { Recorder?.Shutdown(); } catch (Exception ex) { Log.Error("Relaunch shutdown failed", ex); }
+        try { Store?.SaveNow(); } catch { }
+        Log.Info("Relaunching Framelock with a fresh capture session");
+
+        _activate?.Dispose();
+        _activate = null;
+        try { _mutex?.ReleaseMutex(); } catch { }
+        _mutex?.Dispose();
+        _mutex = null;
+
+        if (Environment.ProcessPath is { Length: > 0 } exe)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(exe, "--relaunch") { UseShellExecute = true });
+            }
+            catch (Exception ex) { Log.Error("Failed to start relaunched Framelock", ex); }
+        }
+        Log.Shutdown();
+        Shutdown(0);
     }
 
     protected override void OnSessionEnding(SessionEndingCancelEventArgs e)

@@ -26,7 +26,7 @@ public partial class MainWindow : Window
     private WriteableBitmap? _previewBmp;
     private long _lastFrameTicks;
     private HotkeyManager? _hotkeys;
-    private bool _hotkeysSuspended, _hotkeyWarned, _trayHintShown, _reallyClosing, _pickingRegion, _capturePickBusy;
+    private bool _hotkeysSuspended, _hotkeyWarned, _trayHintShown, _reallyClosing, _relaunching, _pickingRegion, _capturePickBusy;
     private TrayIcon? _tray;
     private HudWindow? _hud;
     private BorderWindow? _border;
@@ -56,6 +56,7 @@ public partial class MainWindow : Window
             }
         };
         _rec.CountdownRequested += secs => CountdownWindow.ShowOn(CaptureScreenRect(), secs);
+        _rec.RelaunchRequested += () => _ = RelaunchAppAsync();
         _rec.PipelineChanged += () => { _vm.OnPipelineChanged(); _previewBmp = null; };
         _rec.PropertyChanged += OnRecorderChanged;
         _s.PropertyChanged += OnSettingChanged;
@@ -158,6 +159,32 @@ public partial class MainWindow : Window
     {
         _reallyClosing = true;
         Close();
+    }
+
+    private void RelaunchForCapture_Click(object sender, RoutedEventArgs e) => _ = RelaunchAppAsync();
+
+    private async Task RelaunchAppAsync()
+    {
+        if (_relaunching) return;
+        _relaunching = true;
+        try
+        {
+            if (_rec.IsRecording) await _rec.StopRecordingAsync();
+            CaptureBarSession.CancelActive();
+            _previewTimer.Stop();
+            _hud?.Close();
+            _border?.Close();
+            _tray?.Dispose();
+            _hotkeys?.Dispose();
+            _reallyClosing = true;
+            ((App)Application.Current).Relaunch();
+        }
+        catch (Exception ex)
+        {
+            _relaunching = false;
+            Log.Error("Relaunch failed", ex);
+            Toast.Show(new Notification("Could not relaunch", ex.Message, IsError: true));
+        }
     }
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)

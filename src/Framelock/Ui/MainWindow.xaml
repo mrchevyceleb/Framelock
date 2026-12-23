@@ -257,6 +257,19 @@
                                     Visibility="{Binding StatsText, Converter={StaticResource NullVis}}">
                                 <TextBlock FontSize="12" FontFamily="Cascadia Mono, Consolas" Foreground="{StaticResource TextDimBrush}" Text="{Binding StatsText}" />
                             </Border>
+                            <!-- black-screen / stalled capture alert -->
+                            <Border HorizontalAlignment="Center" VerticalAlignment="Top" Margin="18,48,18,18" MaxWidth="560"
+                                    CornerRadius="8" Padding="12,8" Background="#EE241014" BorderBrush="{StaticResource RecBrush}" BorderThickness="1.5"
+                                    Visibility="{Binding Rec.VideoAlertText, Converter={StaticResource NullVis}}">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Rec.VideoAlertText}" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource RecBrush}"
+                                               VerticalAlignment="Center" Margin="0,0,10,0" />
+                                    <TextBlock Text="{Binding Rec.VideoAlertTooltip}" FontSize="12" Foreground="{StaticResource TextBrush}"
+                                               TextWrapping="Wrap" MaxWidth="340" VerticalAlignment="Center" />
+                                    <Button Style="{StaticResource PrimaryButton}" Content="Relaunch" Padding="10,4" Margin="12,0,0,0" VerticalAlignment="Center"
+                                            Click="RelaunchForCapture_Click" />
+                                </StackPanel>
+                            </Border>
                             <Border HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="18" CornerRadius="6" Padding="10,5" Background="#D90D0E12"
                                     x:Name="OverlayHint" Visibility="Collapsed">
                                 <TextBlock FontSize="12" Foreground="{StaticResource TextDimBrush}" Text="Drag overlays to move them · drag the corner to resize · Shift disables snapping" />

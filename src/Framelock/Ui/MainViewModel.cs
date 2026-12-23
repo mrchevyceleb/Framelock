@@ -477,6 +477,7 @@ public sealed class MainViewModel : ObservableObject
             if (st.Encoding) parts.Add($"{st.VideoMbps:F0} Mbps");
             if (st.Lagged > 0 || st.EncoderDropped > 0) parts.Add($"{st.Lagged + st.EncoderDropped} skipped");
             if (st.Hdr) parts.Add("HDR→SDR");
+            if (string.Equals(st.BackendName, "DXGI", StringComparison.OrdinalIgnoreCase)) parts.Add("DXGI");
             return string.Join("  ·  ", parts);
         }
     }

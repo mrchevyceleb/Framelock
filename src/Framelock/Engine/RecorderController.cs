@@ -105,10 +105,25 @@ public sealed class RecorderController : ObservableObject, IDisposable
     public bool AudioAlertSevere { get => _audioAlertSevere; private set => Set(ref _audioAlertSevere, value); }
     public bool AudioAlertCanUnmute { get => _audioAlertCanUnmute; private set => Set(ref _audioAlertCanUnmute, value); }
 
+    // Black-screen / wedged-capture watch: detects solid-black frames (even with a live cursor), recovers via WGC recycle / DXGI fallback,
+    // and surfaces a HUD/preview/toast alert with one-click relaunch when recovery cannot restore video in-process.
+    private readonly CaptureHealthMonitor _captureMonitor = new();
+    private long _lastCaptureTick, _lastDwmCheckTicks;
+    private int _dwmPid;
+    private bool _dwmOrGpuResetSeen, _dwmRestartPending, _pendingDxgiFallbackToast, _handlingDeviceLost;
+    private string _videoAlertText = "", _videoAlertTooltip = "";
+    public bool ForceDxgiBackend { get; set; }
+    public string VideoAlertText { get => _videoAlertText; private set => Set(ref _videoAlertText, value); }
+    public string VideoAlertTooltip { get => _videoAlertTooltip; private set => Set(ref _videoAlertTooltip, value); }
+    public event Action? RelaunchRequested;
+    public void RequestRelaunch() => RelaunchRequested?.Invoke();
+
     public RecorderController(SettingsStore store, Dispatcher ui)
     {
         _store = store;
         _ui = ui;
+        _dwmPid = QueryCurrentSessionDwmPid();
+        _lastCaptureTick = _lastDwmCheckTicks = Stopwatch.GetTimestamp();
         _tick = new DispatcherTimer(DispatcherPriority.Background, ui) { Interval = TimeSpan.FromMilliseconds(250) };
         _tick.Tick += (_, _) => OnTick();
         _tick.Start();
@@ -223,6 +238,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
                 _pipeline.PreviewEnabled = PreviewWanted;
                 _pipeline.SourceLost += msg => _ui.BeginInvoke(() => OnSourceLost(msg));
                 _pipeline.EncoderFailed += msg => _ui.BeginInvoke(() => OnEncoderFailed(msg));
+                _pipeline.DeviceLost += hr => _ui.BeginInvoke(() => OnDeviceLost(hr));
                 _pipeline.Fatal += ex => _ui.BeginInvoke(() => OnFatal(ex));
                 _pipeline.WebcamOverlayExited += () => _ui.BeginInvoke(() => { if (DesiredWebcamConfig() != _webcamConfig) _ = SyncWebcamAsync(); });
                 _pipeline.Audio.MicResolved += (id, name, dropped) => _ui.BeginInvoke(() => OnMicResolved(id, name, dropped));
@@ -246,7 +262,8 @@ public sealed class RecorderController : ObservableObject, IDisposable
         if (target != _lastTarget)
         {
             _lastTarget = target;
-            _pipeline.SetTarget(target);
+            ClearCaptureAlert();
+            _pipeline.SetTarget(target, ForceDxgiBackend);
         }
         _pipeline.WebcamOnly = Settings.SourceKind == SourceKind.Webcam;
         _pipeline.Webcam = _webcam;
@@ -324,6 +341,7 @@ public sealed class RecorderController : ObservableObject, IDisposable
         if (_replay != null) { p.Hub.Remove(_replay); _replay.Dispose(); _replay = null; ReplayActive = false; }
         p.Dispose();
         p.ReleaseStreamInfos();
+        ClearCaptureAlert();
         PipelineChanged?.Invoke();
     }
 
@@ -923,14 +941,141 @@ public sealed class RecorderController : ObservableObject, IDisposable
         AudioAlertCanUnmute = false;
     }
 
+    private void ClearCaptureAlert()
+    {
+        _captureMonitor.Reset();
+        _pendingDxgiFallbackToast = false;
+        _dwmRestartPending = false;
+        _lastCaptureTick = Stopwatch.GetTimestamp();
+        VideoAlertText = VideoAlertTooltip = "";
+    }
+
+    private static int QueryCurrentSessionDwmPid()
+    {
+        try
+        {
+            int sessionId = Process.GetCurrentProcess().SessionId;
+            int found = 0;
+            foreach (var proc in Process.GetProcessesByName("dwm"))
+            {
+                try { if (found == 0 && proc.SessionId == sessionId) found = proc.Id; }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+            return found;
+        }
+        catch { return 0; }
+    }
+
+    private void CheckDwmRestart()
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (now - _lastDwmCheckTicks < Stopwatch.Frequency * 2) return;
+        _lastDwmCheckTicks = now;
+
+        int cur = QueryCurrentSessionDwmPid();
+        if (cur == 0) return;
+        if (_dwmPid == 0) { _dwmPid = cur; return; }
+        if (cur == _dwmPid) return;
+
+        int prev = _dwmPid;
+        _dwmPid = cur;
+        _dwmOrGpuResetSeen = true;
+        if (_pipeline != null) _dwmRestartPending = true;
+        Log.Warn($"DWM restarted in session (PID {prev} -> {cur}); capture monitor notified");
+    }
+
+    private void UpdateCaptureHealth(CapturePipeline p)
+    {
+        long now = Stopwatch.GetTimestamp();
+        double dt = Math.Clamp(Stopwatch.GetElapsedTime(_lastCaptureTick, now).TotalSeconds, 0, 1.0);
+        _lastCaptureTick = now;
+
+        var target = _lastTarget;
+        bool active = Settings.SourceKind != SourceKind.Webcam && target != null;
+        if (!active)
+        {
+            if (_captureMonitor.HasActiveAlert || VideoAlertText.Length > 0) ClearCaptureAlert();
+            return;
+        }
+
+        var snap = p.LatestSignal;
+        if (snap.Generation != p.SourceGeneration) return; // target/backend switch still settling on video thread
+
+        bool dwmRestarted = _dwmRestartPending;
+        _dwmRestartPending = false;
+
+        bool isWindow = target!.Kind == CaptureTargetKind.Window;
+        bool isMinimized = isWindow && Native.IsIconic(target.Handle);
+        bool canFallback = !isWindow && !snap.DxgiFailedForTarget;
+
+        var state = _captureMonitor.Update(new CaptureHealthInput(
+            dt, IsRecording, IsPaused, isWindow, isMinimized,
+            snap.HasFrame, snap.BackendName, canFallback, _dwmOrGpuResetSeen, dwmRestarted, snap.Sample));
+
+        VideoAlertText = state.BadgeText;
+        VideoAlertTooltip = state.BadgeTooltip;
+
+        if (_pendingDxgiFallbackToast && string.Equals(snap.BackendName, "DXGI", StringComparison.OrdinalIgnoreCase)
+            && snap.HasFrame && snap.Sample.HasSample && !snap.Sample.IsBlack)
+        {
+            _pendingDxgiFallbackToast = false;
+            Log.Warn($"Capture recovered on DXGI Desktop Duplication (lit={snap.Sample.LitCells}/{snap.Sample.TotalCells}, maxCh={snap.Sample.MaxChannel})");
+            Notify?.Invoke(new Notification("Capture recovered",
+                "Windows capture stalled on black frames, so Framelock switched to Desktop Duplication automatically."));
+        }
+
+        if (state.Recovery == CaptureRecoveryAction.RecycleWgc)
+        {
+            Log.Warn($"Recycling {snap.BackendName} capture for {target.Name} (hasFrame={snap.HasFrame}, lit={snap.Sample.LitCells}/{snap.Sample.TotalCells}, maxCh={snap.Sample.MaxChannel}, dwmReset={_dwmOrGpuResetSeen}, recording={IsRecording})");
+            _ = p.RecycleCaptureAsync();
+        }
+        else if (state.Recovery == CaptureRecoveryAction.FallbackToDxgi)
+        {
+            Log.Warn($"Capture remained black/stalled on {snap.BackendName} after recycle for {target.Name} (hasFrame={snap.HasFrame}, lit={snap.Sample.LitCells}/{snap.Sample.TotalCells}, maxCh={snap.Sample.MaxChannel}); falling back to DXGI Desktop Duplication");
+            _pendingDxgiFallbackToast = true;
+            _ = p.SwitchToDxgiAsync();
+        }
+
+        if (state.Warning is { } w)
+        {
+            Log.Warn($"Capture alert raised: {w.Title} (backend={snap.BackendName}, hasFrame={snap.HasFrame}, lit={snap.Sample.LitCells}/{snap.Sample.TotalCells}, dwmReset={_dwmOrGpuResetSeen})");
+            Notify?.Invoke(new Notification(w.Title, w.Message, IsError: true,
+                ActionLabel: "Relaunch Framelock", OnAction: RequestRelaunch));
+        }
+    }
+
+    private async void OnDeviceLost(int hr)
+    {
+        if (_handlingDeviceLost || _shutDown) return;
+        _handlingDeviceLost = true;
+        try
+        {
+            _dwmOrGpuResetSeen = true;
+            Log.Warn($"Handling D3D11 GPU device reset (HRESULT 0x{hr:X8}, state={State})");
+            if (IsRecording)
+            {
+                Notify?.Invoke(new Notification("Graphics driver reset",
+                    "Your GPU driver reset while recording. Saving the video captured so far and restarting capture.", IsError: true));
+                await StopRecordingAsync(abort: true);
+            }
+            DisposePipeline();
+            if (NeedPipeline) EnsurePipeline();
+        }
+        catch (Exception ex) { Log.Error("Device reset recovery failed", ex); }
+        finally { _handlingDeviceLost = false; }
+    }
+
     private void OnTick()
     {
+        CheckDwmRestart();
         if (_webcam?.IsStalled == true && !WebcamStatus.StartsWith("Webcam stopped"))
         {
             OnWebcamLost("Webcam stopped sending frames. Reconnect it or choose another camera.");
         }
         var p = _pipeline;
         Stats = p?.Stats;
+        if (p != null) UpdateCaptureHealth(p);
         if (p != null && IsRecording)
         {
             long now = State == RecorderState.Paused ? _pauseStartUs : p.NowUs;
