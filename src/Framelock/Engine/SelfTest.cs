@@ -116,6 +116,8 @@ public static partial class SelfTest
             var sw = Stopwatch.StartNew();
             await rc.StartRecordingAsync();
             if (!rc.IsRecording) throw new Exception("Recording did not start: " + rc.StatusText);
+            // Measure actual unpaused recording time (includes motion-window setup and SaveReplayAsync while recording).
+            var activeTime = Stopwatch.StartNew();
             var pipe = rc.Pipeline;
             long laggedStart = pipe?.Lagged ?? 0;
             long droppedStart = pipe?.EncoderDropped ?? 0;
@@ -125,23 +127,25 @@ public static partial class SelfTest
             var flicker = Opt("motion", "1") == "1" ? ShowMotionWindow() : null;
 
             bool pause = Opt("pause", "0") == "1";
-            double expected = seconds;
             if (pause)
             {
                 await Task.Delay(seconds * 500);
                 rc.TogglePause();
+                activeTime.Stop();
                 await Task.Delay(1500);
                 rc.TogglePause();
+                activeTime.Start();
                 await Task.Delay(seconds * 500);
             }
             else await Task.Delay(seconds * 1000);
             rc.AddMarker();
             await Task.Delay(300);
-            expected += 0.3;
             var st = rc.Stats;
             Say($"Stats: backend={st?.BackendName ?? "-"}, out {st?.OutputFps:F1} fps, capture {st?.CaptureFps:F1} fps, lagged {st?.Lagged}, enc dropped {st?.EncoderDropped}, {st?.VideoMbps:F1} Mbps, work {st?.WorkMsAvg:F2}/{st?.WorkMsMax:F1} ms, source {st?.SourceWidth}x{st?.SourceHeight} hdr={st?.Hdr}, {st?.EncoderLabel}");
             Say($"Audio: desktop={rc.Pipeline?.Audio.DesktopStatus} mic={rc.Pipeline?.Audio.MicStatus} (id={s.MicDeviceId ?? "default"}, name={s.MicDeviceName ?? "-"})");
             if (s.ReplayEnabled) await rc.SaveReplayAsync();
+            activeTime.Stop();
+            double expected = activeTime.Elapsed.TotalSeconds;
             await rc.StopRecordingAsync();
             // Sample live pipeline counters after replay and stop complete so late CPU spikes cannot slip past a 1 s stats window.
             long lagged = (pipe?.Lagged ?? 0) - laggedStart;

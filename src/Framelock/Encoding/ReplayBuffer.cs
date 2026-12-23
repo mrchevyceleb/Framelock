@@ -70,12 +70,20 @@ public sealed class ReplayBuffer : IPacketSink, IDisposable
             else break;
         }
         if (cut == null) return;
-        while (_packets.First != null && _packets.First != cut)
+        // Keep audio packets with PtsUs >= cut that arrived before the keyframe (due to video encoder lookahead)
+        // so rolling trims don't strip the first ~100 ms of audio belonging to cut.
+        long cutPts = cut.Value.PtsUs;
+        for (var n = _packets.First; n != null && n != cut;)
         {
-            var p = _packets.First.Value;
-            _packets.RemoveFirst();
-            _bytes -= p.Size;
-            p.Dispose();
+            var next = n.Next;
+            var p = n.Value;
+            if (p.IsVideo || p.PtsUs < cutPts)
+            {
+                _packets.Remove(n);
+                _bytes -= p.Size;
+                p.Dispose();
+            }
+            n = next;
         }
     }
 
@@ -99,21 +107,33 @@ public sealed class ReplayBuffer : IPacketSink, IDisposable
             string? error = null;
             try
             {
-                // Prefer a keyframe covered by every buffered audio track (within one 21 ms AAC frame) so an in-flight
-                // pre-attach video keyframe from encoder lookahead doesn't leave a silent gap at the start of the replay.
-                long? audioStart = null;
-                foreach (var g in snapshot.Where(p => !p.IsVideo).GroupBy(p => p.Track))
+                long? lastVideoEnd = null;
+                foreach (var p in snapshot)
+                    if (p.IsVideo && (lastVideoEnd == null || p.PtsUs + p.DurationUs > lastVideoEnd))
+                        lastVideoEnd = p.PtsUs + p.DurationUs;
+                if (lastVideoEnd is not long end) throw new InvalidOperationException("The replay buffer is still empty.");
+
+                // Prefer a keyframe covered by every buffered audio track (within one 21 ms AAC frame) with at least
+                // one writable audio packet before video end, so mid-stream attach doesn't leave a silent start gap
+                // and an early save never picks a keyframe ahead of buffered audio.
+                long? audioStart = null, audioEnd = null;
+                foreach (var g in snapshot.Where(p => !p.IsVideo && p.PtsUs + p.DurationUs <= end).GroupBy(p => p.Track))
                 {
-                    long trackMin = g.Min(p => p.PtsUs);
-                    audioStart = audioStart is long cur ? Math.Max(cur, trackMin) : trackMin;
+                    long trackMin = long.MaxValue, trackMax = long.MinValue;
+                    foreach (var p in g)
+                    {
+                        if (p.PtsUs < trackMin) trackMin = p.PtsUs;
+                        if (p.PtsUs > trackMax) trackMax = p.PtsUs;
+                    }
+                    audioStart = audioStart is long curMin ? Math.Max(curMin, trackMin) : trackMin;
+                    audioEnd = audioEnd is long curMax ? Math.Min(curMax, trackMax) : trackMax;
                 }
-                var start = (audioStart is long aStart
-                    ? snapshot.FirstOrDefault(p => p.IsVideo && p.IsKey && p.PtsUs >= aStart - 25_000)
+                var start = (audioStart is long aStart && audioEnd is long aEnd
+                    ? snapshot.FirstOrDefault(p => p.IsVideo && p.IsKey && p.PtsUs >= aStart - 25_000 && p.PtsUs <= aEnd)
                     : null) ?? snapshot.FirstOrDefault(p => p.IsVideo && p.IsKey);
                 if (start == null) throw new InvalidOperationException("The replay buffer is still empty.");
                 long offset = start.PtsUs;
                 // Encoders hold a few frames of latency: end the audio where the video ends.
-                long end = snapshot.Where(p => p.IsVideo).Max(p => p.PtsUs + p.DurationUs);
                 bool begun = false;
                 foreach (var p in snapshot)
                 {
